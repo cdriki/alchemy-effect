@@ -128,10 +128,13 @@ yield* AWS.Route53.Record("WebsiteAlias", {
 ```
 
 Note that `aliasTarget.hostedZoneId` is the *distribution's* hosted zone ID
-(an attribute CloudFront exposes), not your own zone's. Records are written
-with `UPSERT` — create and update are the same operation — and the provider
-waits for the Route 53 change to reach `INSYNC` before returning, so the
-record is live when the deploy finishes.
+(an attribute CloudFront exposes), not your own zone's. Fresh records use
+Route 53 `CREATE`, so deployment fails rather than overwriting an existing
+record. A pre-existing exact match requires explicit `--adopt` or
+`adopt(true)`; records with different values, TTL, alias, routing policy, or
+health settings cannot be adopted. Owned updates atomically delete the exact
+observed record and create its replacement. The provider waits for each Route
+53 change to reach `INSYNC` before returning.
 
 ## Custom domain for API Gateway
 

@@ -1,3 +1,4 @@
+import { adopt, OwnedBySomeoneElse } from "@/AdoptPolicy";
 import * as AWS from "@/AWS";
 import { Record } from "@/AWS/Route53";
 import * as Provider from "@/Provider";
@@ -7,6 +8,7 @@ import * as route53 from "@distilled.cloud/aws/route-53";
 import { expect } from "alchemy-test";
 import * as Effect from "effect/Effect";
 import * as Schedule from "effect/Schedule";
+import { findCauseFailure } from "./cause.ts";
 import * as Stream from "effect/Stream";
 
 const { test } = Test.make({ providers: AWS.providers() });
@@ -49,24 +51,25 @@ const ensureZone = findZoneIdByName.pipe(
   Effect.flatMap((existing) =>
     existing !== undefined
       ? Effect.succeed(normalizeId(existing))
-      : route53
-          .createHostedZone({
-            Name: zoneName,
-            CallerReference: `${callerReference}-${crypto.randomUUID()}`,
-          })
-          .pipe(
-            Effect.map((response) => normalizeId(response.HostedZone.Id)),
-            // A concurrent attempt won the race — fall back to the lookup.
-            Effect.catchTag("HostedZoneAlreadyExists", () =>
-              findZoneIdByName.pipe(
-                Effect.flatMap((id) =>
-                  id !== undefined
-                    ? Effect.succeed(normalizeId(id))
-                    : Effect.fail(new Error(zoneNotYetListable)),
-                ),
+      : Effect.sync(() => crypto.randomUUID()).pipe(
+          Effect.flatMap((uuid) =>
+            route53.createHostedZone({
+              Name: zoneName,
+              CallerReference: `${callerReference}-${uuid}`,
+            }),
+          ),
+          Effect.map((response) => normalizeId(response.HostedZone.Id)),
+          // A concurrent attempt won the race — fall back to the lookup.
+          Effect.catchTag("HostedZoneAlreadyExists", () =>
+            findZoneIdByName.pipe(
+              Effect.flatMap((id) =>
+                id !== undefined
+                  ? Effect.succeed(normalizeId(id))
+                  : Effect.fail(new Error(zoneNotYetListable)),
               ),
             ),
           ),
+        ),
   ),
   Effect.retry({
     while: (e) => e instanceof Error && e.message === zoneNotYetListable,
@@ -75,9 +78,8 @@ const ensureZone = findZoneIdByName.pipe(
   }),
 );
 
-// Create/delete the record set out of band. The Alchemy engine's own deploy
-// path is currently blocked by a distilled schema bug (see the file footer),
-// so we seed the record directly to exercise `list()` against real Route53.
+// Create/delete the record set out of band so `list()` is verified against a
+// record that is not already represented in Alchemy state.
 const changeRecord = (hostedZoneId: string, action: "UPSERT" | "DELETE") =>
   route53
     .changeResourceRecordSets({
@@ -155,17 +157,16 @@ test.provider(
 // with no attributes — and the Output-valued props (`hostedZoneId` flows from
 // the zone resource, `name` is typically derived from it) do not survive the
 // state round-trip: they deserialize as `undefined`. Plan's recovery branch
-// then calls `provider.read` with those junk props, which crashed in
+// then calls `provider.read` with those junk props, which previously crashed in
 // `normalizeHostedZoneId(undefined)` (`undefined is not an object (evaluating
 // 'hostedZoneId.replace')`) and wedged the stack. When `read` reports "not
-// found", the same junk `olds` flow into `diff`, whose unguarded
-// `normalizeHostedZoneId(olds.hostedZoneId)` / `normalizeName(olds.name)`
-// were the next crash sites — so one wedged redeploy exercises all the guards.
+// found", the same junk `olds` flowed into `diff`. Recovery now retries `read`
+// with current resolved props and routes the discovered record through
+// canonical explicit adoption instead of blindly writing it.
 //
 // Deploy into the standing zone (see `ensureZone`), wedge the persisted row
-// into exactly that shape, and assert the next deploy recovers: `read`
-// returns undefined, `diff` falls through to the create recovery path, and
-// reconcile's UPSERT converges on the half-created record.
+// into exactly that shape, assert recovery is adoption-gated, then explicitly
+// adopt the exact existing record without mutating it.
 const recoveryRecordName = `pr770-recovery.${zoneName}`;
 const recoveryRecordValue = '"pr770-recovery"';
 
@@ -189,6 +190,14 @@ const deleteRecoveryRecord = (hostedZoneId: string) =>
       },
     })
     .pipe(Effect.ignore);
+
+const findOwnedError = (
+  cause: Parameters<typeof findCauseFailure>[0],
+): OwnedBySomeoneElse | undefined =>
+  findCauseFailure(
+    cause,
+    (value): value is OwnedBySomeoneElse => value instanceof OwnedBySomeoneElse,
+  );
 
 test.provider(
   "recovers a half-created record whose creating-state lost Output-valued props (#736)",
@@ -255,9 +264,23 @@ test.provider(
         },
       });
 
-      // Before the fix this crashed in plan with
-      // `TypeError: undefined is not an object (evaluating 'hostedZoneId.replace')`.
-      const recovered = yield* deployRecord();
+      const collision = yield* deployRecord().pipe(
+        Effect.as(undefined),
+        Effect.catchCause((cause) => Effect.succeed(findOwnedError(cause))),
+      );
+      expect(collision).toBeInstanceOf(OwnedBySomeoneElse);
+
+      const recovered = yield* stack.deploy(
+        Effect.gen(function* () {
+          return yield* Record("RecoveryRecord", {
+            hostedZoneId,
+            name: recoveryRecordName,
+            type: "TXT",
+            ttl: 60,
+            records: [recoveryRecordValue],
+          }).pipe(adopt(true));
+        }),
+      );
       expect(normalizeId(recovered.hostedZoneId)).toBe(
         normalizeId(hostedZoneId),
       );
