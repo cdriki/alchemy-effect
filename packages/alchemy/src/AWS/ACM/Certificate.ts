@@ -502,12 +502,11 @@ export const CertificateProvider = (
             },
           })
           .pipe(
-            Effect.catchTag("InvalidChangeBatch", (error) =>
+            Effect.catchTag("InvalidChangeBatch", () =>
               findValidationRecords(hostedZoneId, record).pipe(
-                Effect.flatMap((raced) => {
-                  if (raced.length === 0) return Effect.fail(error);
-                  return acceptValidationRecord(hostedZoneId, record, raced);
-                }),
+                Effect.flatMap((raced) =>
+                  acceptValidationRecord(hostedZoneId, record, raced),
+                ),
               ),
             ),
           );

@@ -38,6 +38,7 @@ const validationRecord = {
 const makeValidationRoute53Client = (
   initial: route53.ResourceRecordSet[] = [],
   options: {
+    rejectCreate?: boolean;
     raceRecord?: route53.ResourceRecordSet;
     onList?: () => void;
     onCreate?: () => void;
@@ -66,6 +67,11 @@ const makeValidationRoute53Client = (
           options.onCreate?.();
           return yield* Effect.fail(
             new route53.InvalidChangeBatch({ message: "record exists" }),
+          );
+        }
+        if (options.rejectCreate) {
+          return yield* Effect.fail(
+            new route53.InvalidChangeBatch({ message: "create rejected" }),
           );
         }
         const created = input.ChangeBatch.Changes[0]?.ResourceRecordSet;
@@ -364,6 +370,24 @@ it.live("rejects a conflicting DNS validation create-race winner", () => {
           ({ operation }) => operation === "ListResourceRecordSets",
         ),
       ).toHaveLength(2);
+    }),
+  );
+});
+
+it.live("types an unobservable InvalidChangeBatch as a collision", () => {
+  const certificate = makePendingValidationCertificate();
+  const validation = makeValidationRoute53Client([], { rejectCreate: true });
+  return reconcileDnsValidation(certificate, validation.client).pipe(
+    Effect.flip,
+    Effect.map((error) => {
+      expect(error).toBeInstanceOf(CertificateValidationRecordConflict);
+      expect(error).toMatchObject({
+        message: "ACM validation record was not found after creation",
+        observedValues: [],
+      });
+      expect(
+        validation.calls.some(({ operation }) => operation === "GetChange"),
+      ).toBe(false);
     }),
   );
 });
