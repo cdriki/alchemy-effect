@@ -1,6 +1,10 @@
-import { adopt, AdoptPolicy, Unowned } from "@/AdoptPolicy";
+import { adopt, AdoptPolicy, OwnedBySomeoneElse, Unowned } from "@/AdoptPolicy";
 import { dedupeBindings } from "@/Diff";
 import type { Input, InputProps } from "@/Input";
+import {
+  unwrapRpcHandlers,
+  wrapRpcHandlers,
+} from "@/Local/RpcSerialization.ts";
 import * as Namespace from "@/Namespace.ts";
 import * as Output from "@/Output";
 import * as Plan from "@/Plan";
@@ -1484,6 +1488,11 @@ describe("prior crash in 'updating' state", () => {
       props: {
         string: "A",
       },
+      old: {
+        props: { string: "A" },
+        attr: {},
+        bindings: [],
+      },
     },
     props: {
       string: "A",
@@ -1508,6 +1517,11 @@ describe("prior crash in 'updating' state", () => {
       props: {
         string: "A",
       },
+      old: {
+        props: { string: "A" },
+        attr: {},
+        bindings: [],
+      },
     },
     props: {
       string: "B",
@@ -1531,6 +1545,11 @@ describe("prior crash in 'updating' state", () => {
       status: "updating",
       props: {
         replaceString: "A",
+      },
+      old: {
+        props: { replaceString: "A" },
+        attr: {},
+        bindings: [],
       },
     },
     props: {
@@ -2339,6 +2358,49 @@ describe("whole-resource refs resolve to the upstream's stable attributes", () =
       expect(plan.resources.B!.action).toBe("noop");
     }),
   );
+
+  test(
+    "legacy updating state without old resolves downstream inputs safely",
+    Effect.gen(function* () {
+      const attrs: TestResource["Attributes"] = {
+        string: "old-value",
+        stringArray: [],
+        stableString: "A",
+        stableArray: ["A"],
+        replaceString: undefined,
+        redacted: undefined,
+        redactedArray: undefined,
+      };
+      yield* seed({
+        A: {
+          instanceId,
+          providerVersion: 0,
+          logicalId: "A",
+          fqn: "A",
+          namespace: undefined,
+          resourceType: "Test.TestResource",
+          status: "updating",
+          props: { string: "old-value" },
+          attr: attrs,
+          downstream: [],
+          bindings: [],
+        },
+      });
+
+      const plan = yield* Effect.gen(function* () {
+        const A = yield* TestResource("A", { string: "new-value" });
+        yield* TestResource("B", { string: A.string });
+      }).pipe(
+        makePlan,
+        Effect.provideService(TestResourceHooks, {
+          read: () => Effect.succeed(attrs),
+        }),
+      );
+
+      expect(plan.resources.A?.action).toBe("update");
+      expect(plan.resources.B?.action).toBe("create");
+    }),
+  );
 });
 
 describe("diff.stables overrides provider.stables", () => {
@@ -2971,6 +3033,35 @@ describe("engine-level adoption", () => {
         const reason = exit.cause.reasons.find(Cause.isFailReason);
         expect((reason?.error as any)?._tag).toBe("OwnedBySomeoneElse");
         expect((reason?.error as any)?.resourceType).toBe("Test.TestResource");
+      }
+    }),
+  );
+
+  test(
+    "RPC Unowned read result still requires adoption",
+    Effect.gen(function* () {
+      const remote = unwrapRpcHandlers(
+        wrapRpcHandlers({
+          read: () => Effect.succeed(Unowned(ownedAttrs)),
+        }),
+      );
+      const exit = yield* makeAdoptPlan(
+        Effect.gen(function* () {
+          yield* TestResource("Foreign", { string: "hello" });
+        }),
+        {
+          adopt: false,
+          readHook: () => remote.read(),
+        },
+      ).pipe(Effect.exit);
+
+      expect(Exit.isFailure(exit)).toBe(true);
+      if (Exit.isFailure(exit)) {
+        const error = Cause.findErrorOption(exit.cause);
+        expect(Option.isSome(error)).toBe(true);
+        if (Option.isSome(error)) {
+          expect(error.value).toBeInstanceOf(OwnedBySomeoneElse);
+        }
       }
     }),
   );

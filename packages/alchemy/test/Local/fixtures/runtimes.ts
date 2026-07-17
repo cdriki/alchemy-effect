@@ -25,12 +25,7 @@ export const runtimes = (): Array<Runtime> => [
   },
   {
     name: "node",
-    argv: (entry) => [
-      "node",
-      "--experimental-transform-types",
-      "--no-warnings=ExperimentalWarning",
-      entry,
-    ],
+    argv: (entry) => ["node", "--import", "tsx", entry],
     available: hasBin("node"),
   },
 ];

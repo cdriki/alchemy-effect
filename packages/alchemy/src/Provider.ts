@@ -1,4 +1,5 @@
 import * as Context from "effect/Context";
+import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -59,6 +60,17 @@ export interface Provider<
 }
 
 type LifecycleServices = InstanceId | Artifacts;
+
+/**
+ * The provider cannot validate a recovery read because persisted input is
+ * incomplete. Recovery may retry with current resolved props when available;
+ * deletion must fail closed rather than treating the resource as absent.
+ */
+export class ReadIdentityUnavailable extends Data.TaggedError(
+  "ReadIdentityUnavailable",
+)<{
+  message: string;
+}> {}
 
 export const Provider = <R extends ResourceLike>(
   type: R["Type"],
@@ -197,7 +209,14 @@ export interface ProviderService<
     olds: Props<Res>;
     // what is the ARN?
     output: Res["Attributes"] | undefined; // current state -> synced state
+    /** Whether this read is probing incomplete persisted props during recovery. */
+    recovery?: boolean;
   }): Effect.Effect<Res["Attributes"] | undefined, any, ReadReq>;
+  /** Whether two attribute snapshots address the same cloud identity. */
+  sameIdentity?(
+    left: Res["Attributes"],
+    right: Res["Attributes"],
+  ): Effect.Effect<boolean>;
   /**
    * Properties that are always stable across any update.
    */

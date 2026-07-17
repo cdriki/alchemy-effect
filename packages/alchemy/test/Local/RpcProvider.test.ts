@@ -181,6 +181,28 @@ describe("Local.RpcProvider.effect", () => {
       expect(capture.artifact).not.toBe(result.differentInstanceId.artifact);
     }),
   );
+
+  it.effect("proxies Effect-returning identity comparisons", () =>
+    Effect.gen(function* () {
+      const [, result] = yield* useProvider((provider) => {
+        const sameIdentity = provider.sameIdentity;
+        if (sameIdentity === undefined) {
+          return Effect.fail(new Error("sameIdentity is unavailable"));
+        }
+        return Effect.all({
+          same: sameIdentity(
+            { ok: true, artifact: "one" },
+            { ok: false, artifact: "one" },
+          ),
+          different: sameIdentity(
+            { ok: true, artifact: "one" },
+            { ok: true, artifact: "two" },
+          ),
+        });
+      });
+      expect(result).toEqual({ same: true, different: false });
+    }),
+  );
 });
 
 const artifact = Effect.sync(() => crypto.randomUUID()).pipe(
@@ -210,6 +232,8 @@ const TestResourceProvider = (capture: Capture) =>
             return { timestamp: new Date(0), message: "ok" };
           }),
         ),
+      sameIdentity: (left, right) =>
+        Effect.succeed(left.artifact === right.artifact),
       delete: Effect.fn(function* () {}),
     }),
   );

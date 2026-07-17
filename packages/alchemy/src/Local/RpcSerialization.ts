@@ -6,6 +6,7 @@ import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as NodeUtil from "node:util";
+import { Unowned } from "../AdoptPolicy.ts";
 import * as Output from "../Output.ts";
 import { isRedactedMarker, type RedactedMarker } from "../RuntimeContext.ts";
 
@@ -28,8 +29,12 @@ type RpcWrappedStreamHandler<Args extends Array<any>, Success, Error> = (
 type RpcSerializedStream<Success, _Error> = ReadableStream<Success>;
 
 type RpcSerializedExit<Success, Error> =
-  | { _tag: "Success"; value: Success }
+  | { _tag: "Success"; result: RpcSerializedSuccess<Success> }
   | { _tag: "Failure"; cause: Array<RpcSerializedCause<Error>> };
+
+type RpcSerializedSuccess<Success> =
+  | { _tag: "Owned"; value: Success }
+  | { _tag: "Unowned"; attributes: Success & object };
 
 type RpcSerializedCause<Error> =
   | { _tag: "Fail"; error: Error }
@@ -92,6 +97,54 @@ export const unwrapRpcHandlers = <T extends Record<string, any>>(
 
 const serializeError = Schema.encodeSync(Schema.Defect());
 
+const serializeSuccess = <A>(value: A): RpcSerializedSuccess<A> => {
+  if (typeof value !== "object" || value === null || !Unowned.is(value)) {
+    return { _tag: "Owned", value };
+  }
+  return Object.create(
+    Object.prototype,
+    Object.getOwnPropertyDescriptors({
+      _tag: "Unowned",
+      attributes: Object.fromEntries(Object.entries(value)),
+    }),
+  );
+};
+
+const deserializeSuccess = <A>(result: RpcSerializedSuccess<A>): A =>
+  result._tag === "Unowned" ? Unowned(result.attributes) : result.value;
+
+const serializeFailure = <Error>(error: Error): Error => {
+  if (typeof error !== "object" || error === null) return error;
+  const serialized = serializeError(error);
+  if (typeof serialized !== "object" || serialized === null) return error;
+
+  const standardFields =
+    error instanceof globalThis.Error
+      ? {
+          name: error.name,
+          message: error.message,
+          stack: error.stack,
+          cause: error.cause,
+        }
+      : {};
+  const descriptors = {
+    ...Object.getOwnPropertyDescriptors(serialized),
+    ...Object.getOwnPropertyDescriptors(standardFields),
+    ...Object.getOwnPropertyDescriptors(
+      Object.fromEntries(Object.entries(error)),
+    ),
+  };
+  if ("_tag" in error && typeof error._tag === "string") {
+    descriptors._tag = {
+      value: error._tag,
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    };
+  }
+  return Object.create(Object.getPrototypeOf(serialized), descriptors);
+};
+
 const wrapRpcEffectHandler = <Args extends Array<any>, Success, Error>(
   handler: RpcEffectHandler<Args, Success, Error>,
 ): RpcWrappedEffectHandler<Args, Success, Error> =>
@@ -101,7 +154,7 @@ const wrapRpcEffectHandler = <Args extends Array<any>, Success, Error>(
     Effect.exit,
     Effect.map((exit): RpcSerializedExit<Success, Error> => {
       if (exit._tag === "Success") {
-        return { _tag: "Success", value: exit.value };
+        return { _tag: "Success", result: serializeSuccess(exit.value) };
       }
       return {
         _tag: "Failure",
@@ -110,7 +163,7 @@ const wrapRpcEffectHandler = <Args extends Array<any>, Success, Error>(
             case "Fail":
               return {
                 _tag: "Fail",
-                error: serializeError(reason.error) as Error,
+                error: serializeFailure(reason.error),
               };
             case "Die":
               return { _tag: "Die", defect: serializeError(reason.defect) };
@@ -140,7 +193,7 @@ const unwrapRpcEffectHandler = <Args extends Array<any>, Success, Error>(
     (args) => Effect.promise(() => handler(args)),
     Effect.flatMap((exit): Exit.Exit<Success, Error> => {
       if (exit._tag === "Success") {
-        return Exit.succeed(exit.value);
+        return Exit.succeed(deserializeSuccess(exit.result));
       }
       return Exit.failCause(
         Cause.fromReasons(

@@ -36,6 +36,7 @@ import * as Output from "./Output.ts";
 import {
   findProviderByType,
   Provider,
+  ReadIdentityUnavailable,
   type ProviderService,
 } from "./Provider.ts";
 import {
@@ -48,8 +49,10 @@ import {
   isActionState,
   State,
   type ActionState,
+  type Attr,
   type CreatedResourceState,
   type CreatingResourceState,
+  type DeletingResourceState,
   type RanActionState,
   type ReplacedResourceState,
   type ReplacingResourceState,
@@ -61,6 +64,51 @@ import { findCycleMembers } from "./Util/scc.ts";
 import { hashInput } from "./Util/sha256.ts";
 
 export type PlanError = never;
+
+type AcceptedObservedResource<A extends object> =
+  | { _tag: "missing" }
+  | { _tag: "accepted"; attributes: A; unowned: boolean };
+
+const withDeletionAttributes = (
+  state: ResourceState,
+  attr: Attr | undefined,
+): ResourceState => {
+  if (attr === undefined) {
+    return {
+      ...state,
+      status: "deleting",
+      props: state.props,
+      attr: undefined,
+      replacementOld:
+        state.status === "deleting"
+          ? state.replacementOld
+          : state.status === "replacing" || state.status === "replaced"
+            ? state.old
+            : undefined,
+    } satisfies DeletingResourceState;
+  }
+  switch (state.status) {
+    case "creating":
+      return { ...state, attr } satisfies CreatingResourceState;
+    case "created":
+      return { ...state, attr } satisfies CreatedResourceState;
+    case "updating":
+      return { ...state, attr } satisfies UpdatingReourceState;
+    case "updated":
+      return { ...state, attr } satisfies UpdatedResourceState;
+    case "deleting":
+      return { ...state, attr } satisfies DeletingResourceState;
+    case "replacing":
+      return { ...state, attr } satisfies ReplacingResourceState;
+    case "replaced":
+      return { ...state, attr } satisfies ReplacedResourceState;
+  }
+  state satisfies never;
+  return state;
+};
+
+const isStateAttributes = (value: object): value is Attr =>
+  !Array.isArray(value);
 
 export const isCRUD = (node: any): node is CRUD => {
   return (
@@ -262,6 +310,37 @@ export const make = <A>(
       });
     });
 
+    const acceptObservedResource = <A extends object>(
+      observed: A | undefined,
+      options: {
+        adopt?: boolean;
+        message: string;
+        resourceType: string;
+        logicalId: string;
+      },
+    ) =>
+      Effect.gen(function* () {
+        if (observed === undefined) {
+          return { _tag: "missing" } satisfies AcceptedObservedResource<A>;
+        }
+        const unowned = Unowned.is(observed);
+        if (unowned) {
+          const adoptThis = options.adopt ?? (yield* shouldAdopt);
+          if (!adoptThis) {
+            return yield* new OwnedBySomeoneElse({
+              message: options.message,
+              resourceType: options.resourceType,
+              logicalId: options.logicalId,
+            });
+          }
+        }
+        return {
+          _tag: "accepted",
+          attributes: stripUnowned(observed),
+          unowned,
+        } satisfies AcceptedObservedResource<A>;
+      });
+
     const resourceFqns = yield* state.list({
       stack: stackName,
       stage: stage,
@@ -309,7 +388,7 @@ export const make = <A>(
               }
 
               const oldProps =
-                oldState.status === "updating"
+                oldState.status === "updating" && oldState.old !== undefined
                   ? oldState.old.props
                   : oldState.props;
 
@@ -760,22 +839,17 @@ export const make = <A>(
                   output: undefined,
                 })
                 .pipe(providePlanScope(fqn, adoptInstanceId));
-              if (readResult !== undefined) {
-                const isUnowned = Unowned.is(readResult);
-                // A resource-scoped `adopt(...)` (captured on the resource at
-                // registration) overrides the stack/CLI default.
-                const adoptThis = resource.Adopt ?? (yield* shouldAdopt);
-                if (isUnowned && !adoptThis) {
-                  return yield* new OwnedBySomeoneElse({
-                    message:
-                      `Cannot adopt resource '${fqn}' (${resource.Type}): ` +
-                      "it exists in the cloud but is not owned by this " +
-                      "stack/stage/logical-id. Re-run with `--adopt` (or " +
-                      "wrap the effect in `adopt(true)`) to take it over.",
-                    resourceType: resource.Type,
-                    logicalId: id,
-                  });
-                }
+              const accepted = yield* acceptObservedResource(readResult, {
+                adopt: resource.Adopt,
+                message:
+                  `Cannot adopt resource '${fqn}' (${resource.Type}): ` +
+                  "it exists in the cloud but is not owned by this " +
+                  "stack/stage/logical-id. Re-run with `--adopt` (or " +
+                  "wrap the effect in `adopt(true)`) to take it over.",
+                resourceType: resource.Type,
+                logicalId: id,
+              });
+              if (accepted._tag === "accepted") {
                 const adoptedState = {
                   status: "created" as const,
                   fqn,
@@ -784,7 +858,7 @@ export const make = <A>(
                   namespace: resource.Namespace,
                   resourceType: resource.Type,
                   props: news,
-                  attr: stripUnowned(readResult),
+                  attr: accepted.attributes,
                   providerVersion: provider.version ?? 0,
                   bindings: [],
                   downstream,
@@ -819,6 +893,247 @@ export const make = <A>(
                 downstream,
               }) as any as T;
 
+            // An interrupted update may have atomically moved the resource to
+            // a new identity before attributes were persisted. If the old
+            // identity vanished, discover the desired identity as unowned and
+            // route it through the canonical adoption gate rather than letting
+            // reconcile infer ownership from an exact value.
+            if (oldState?.status === "updating" && oldState.old === undefined) {
+              const updatingState = oldState;
+              if (!provider.read || !isResolved(updatingState.props)) {
+                return yield* new ReadIdentityUnavailable({
+                  message: `Cannot recover resource '${fqn}' because the legacy updating identity cannot be verified`,
+                });
+              }
+              const observed = yield* provider
+                .read({
+                  id,
+                  fqn,
+                  instanceId: updatingState.instanceId,
+                  olds: updatingState.props,
+                  output: undefined,
+                  recovery: true,
+                })
+                .pipe(providePlanScope(fqn, updatingState.instanceId));
+              if (observed === undefined) {
+                return yield* new ReadIdentityUnavailable({
+                  message: `Cannot recover resource '${fqn}' because the legacy updating identity was not found`,
+                });
+              }
+              const accepted = yield* acceptObservedResource(observed, {
+                adopt: resource.Adopt,
+                message:
+                  `Cannot recover resource '${fqn}' (${resource.Type}): ` +
+                  "the legacy updating identity exists but ownership cannot " +
+                  "be proven. Re-run with `--adopt` (or wrap the effect in " +
+                  "`adopt(true)`) to take it over.",
+                resourceType: resource.Type,
+                logicalId: id,
+              });
+              if (accepted._tag === "accepted") {
+                oldState = {
+                  ...updatingState,
+                  attr: accepted.attributes,
+                  old: {
+                    props: updatingState.props,
+                    attr: accepted.attributes,
+                    bindings: updatingState.bindings,
+                  },
+                };
+              }
+            } else if (
+              oldState?.status === "updating" &&
+              oldState.old !== undefined &&
+              provider.read &&
+              isResolved(oldState.props)
+            ) {
+              const updatingState = oldState;
+              const observedOld = yield* provider
+                .read({
+                  id,
+                  fqn,
+                  instanceId: updatingState.instanceId,
+                  olds: updatingState.old?.props ?? updatingState.props,
+                  output: updatingState.attr,
+                })
+                .pipe(providePlanScope(fqn, updatingState.instanceId));
+              const acceptedOld = yield* acceptObservedResource(observedOld, {
+                adopt: resource.Adopt,
+                message:
+                  `Cannot recover resource '${fqn}' (${resource.Type}): ` +
+                  "the previous cloud identity exists but ownership cannot " +
+                  "be proven. Re-run with `--adopt` (or wrap the effect in " +
+                  "`adopt(true)`) to take it over.",
+                resourceType: resource.Type,
+                logicalId: id,
+              });
+              if (acceptedOld._tag === "accepted") {
+                const ownedOld = acceptedOld.attributes;
+                if (acceptedOld.unowned) {
+                  oldState = {
+                    ...updatingState,
+                    attr: ownedOld,
+                  };
+                }
+                const attempted = yield* provider
+                  .read({
+                    id,
+                    fqn,
+                    instanceId: updatingState.instanceId,
+                    olds: updatingState.props,
+                    output: undefined,
+                    recovery: true,
+                  })
+                  .pipe(
+                    providePlanScope(fqn, updatingState.instanceId),
+                    Effect.catchTag("ReadIdentityUnavailable", () =>
+                      Effect.succeed(undefined),
+                    ),
+                  );
+                const acceptedAttempted = yield* acceptObservedResource(
+                  attempted,
+                  {
+                    adopt: resource.Adopt,
+                    message:
+                      `Cannot recover resource '${fqn}' (${resource.Type}): ` +
+                      "a distinct attempted cloud identity exists but " +
+                      "ownership cannot be proven. Re-run with `--adopt` " +
+                      "(or wrap the effect in `adopt(true)`) to inspect it.",
+                    resourceType: resource.Type,
+                    logicalId: id,
+                  },
+                );
+                if (
+                  acceptedAttempted._tag === "accepted" &&
+                  acceptedAttempted.unowned
+                ) {
+                  const isSameIdentity = provider.sameIdentity
+                    ? yield* provider.sameIdentity(
+                        ownedOld,
+                        acceptedAttempted.attributes,
+                      )
+                    : false;
+                  if (isSameIdentity) {
+                    const { old: _, ...state } = updatingState;
+                    oldState = {
+                      ...state,
+                      status: "updated",
+                      props: updatingState.props,
+                      attr: acceptedAttempted.attributes,
+                    };
+                    forceUpdateAfterAdoption = true;
+                  }
+                }
+              } else {
+                const observedTarget = yield* provider
+                  .read({
+                    id,
+                    fqn,
+                    instanceId: updatingState.instanceId,
+                    olds: updatingState.props,
+                    output: undefined,
+                  })
+                  .pipe(providePlanScope(fqn, updatingState.instanceId));
+                const acceptedTarget = yield* acceptObservedResource(
+                  observedTarget,
+                  {
+                    adopt: resource.Adopt,
+                    message:
+                      `Cannot recover resource '${fqn}' (${resource.Type}): ` +
+                      "the in-flight cloud identity exists but ownership " +
+                      "cannot be proven. Re-run with `--adopt` (or wrap " +
+                      "the effect in `adopt(true)`) to take it over.",
+                    resourceType: resource.Type,
+                    logicalId: id,
+                  },
+                );
+                if (acceptedTarget._tag === "accepted") {
+                  const { old: _, ...state } = updatingState;
+                  oldState = {
+                    ...state,
+                    status: "updated",
+                    props: updatingState.props,
+                    attr: acceptedTarget.attributes,
+                  };
+                  forceUpdateAfterAdoption = true;
+                }
+              }
+            }
+
+            // Once deletion starts, persisted attributes no longer prove
+            // ownership: the delete may have succeeded and a foreign resource
+            // may now occupy the same identity. Re-enter collision-safe create
+            // recovery and require a fresh read/adoption decision.
+            if (oldState?.status === "deleting") {
+              const deletingState = oldState;
+              if (deletingState.props === undefined) {
+                return yield* new ReadIdentityUnavailable({
+                  message: `Cannot recover resource '${fqn}' because persisted deleting props are unavailable`,
+                });
+              }
+              oldState = {
+                ...deletingState,
+                status: "creating",
+                props: deletingState.props,
+                attr: undefined,
+              };
+            }
+
+            // Replacement GC marks each old generation as deleting before the
+            // provider call. A retry must re-establish ownership because the
+            // delete may have succeeded and a foreign resource may now occupy
+            // the same identity.
+            if (
+              oldState?.status === "replaced" &&
+              oldState.old.status === "deleting" &&
+              oldState.old.removalPolicy !== "retain" &&
+              provider.read
+            ) {
+              const replacedState = oldState;
+              const deletingGeneration = replacedState.old;
+              const deletingProps = deletingGeneration.props;
+              if (deletingProps === undefined) {
+                return yield* new ReadIdentityUnavailable({
+                  message: `Cannot resume replacement cleanup for '${fqn}' because persisted deleting props are unavailable`,
+                });
+              }
+              const observed = yield* provider
+                .read({
+                  id,
+                  fqn,
+                  instanceId: deletingGeneration.instanceId,
+                  olds: deletingProps,
+                  output: undefined,
+                })
+                .pipe(providePlanScope(fqn, deletingGeneration.instanceId));
+              if (observed !== undefined && !isStateAttributes(observed)) {
+                return yield* new ReadIdentityUnavailable({
+                  message: `Cannot resume replacement cleanup for '${fqn}' because provider attributes are not state-compatible`,
+                });
+              }
+              const accepted = yield* acceptObservedResource(observed, {
+                adopt: resource.Adopt,
+                message:
+                  `Cannot resume replacement cleanup for '${fqn}' (${resource.Type}): ` +
+                  "the old cloud identity exists but ownership cannot be " +
+                  "proven. Re-run with `--adopt` (or wrap the effect in " +
+                  "`adopt(true)`) to delete it.",
+                resourceType: resource.Type,
+                logicalId: id,
+              });
+              oldState = {
+                ...replacedState,
+                old: {
+                  ...deletingGeneration,
+                  status: "deleting",
+                  attr:
+                    accepted._tag === "accepted"
+                      ? accepted.attributes
+                      : undefined,
+                },
+              };
+            }
+
             // Plan against the persisted state we have, not the ideal final state we
             // hoped to reach last time. Recovery is expressed by mapping each
             // intermediate state back onto a fresh CRUD action.
@@ -829,58 +1144,107 @@ export const make = <A>(
                 state: oldState,
               });
             } else if (
-              oldState.status === "creating" &&
+              (oldState.status === "creating" ||
+                oldState.status === "replacing") &&
               oldState.attr === undefined
             ) {
-              // A create may have succeeded before state persistence failed. If the
-              // provider can recover an attribute snapshot, keep driving the same
-              // create instead of starting over blindly.
-              if (provider.read) {
-                const attr = yield* provider
-                  .read({
+              // Creation of a new generation may have succeeded before state
+              // persistence failed. Recover it only through a fresh ownership
+              // read, including replacement candidates.
+              const recoveryState = oldState;
+              const read = provider.read;
+              if (read) {
+                let recoveredWithCurrentProps = false;
+                const readCurrentProps = () => {
+                  recoveredWithCurrentProps = true;
+                  return read({
                     id,
                     fqn,
-                    instanceId: oldState.instanceId,
-                    olds: oldState.props,
-                    output: oldState.attr,
-                  })
-                  .pipe(providePlanScope(fqn, oldState.instanceId));
-                if (attr) {
-                  // The recovered resource may be foreign: our interrupted
-                  // create could have lost a name race, or died before
-                  // stamping ownership. Route `Unowned` through the same
-                  // adoption table as the cold-start probe above — never
-                  // silently take over (and later mutate/delete) a resource
-                  // we cannot prove we created.
-                  if (Unowned.is(attr)) {
-                    const adoptThis = resource.Adopt ?? (yield* shouldAdopt);
-                    if (!adoptThis) {
-                      return yield* new OwnedBySomeoneElse({
-                        message:
-                          `Cannot resume creating resource '${fqn}' ` +
-                          `(${resource.Type}): a resource with its physical ` +
-                          "identity exists in the cloud but is not owned by " +
-                          "this stack/stage/logical-id. Re-run with `--adopt` " +
-                          "(or wrap the effect in `adopt(true)`) to take it " +
-                          "over.",
-                        resourceType: resource.Type,
-                        logicalId: id,
+                    instanceId: recoveryState.instanceId,
+                    olds: news,
+                    output: undefined,
+                  }).pipe(providePlanScope(fqn, recoveryState.instanceId));
+                };
+                const attr = yield* read({
+                  id,
+                  fqn,
+                  instanceId: recoveryState.instanceId,
+                  olds: recoveryState.props,
+                  output: undefined,
+                  recovery: true,
+                }).pipe(
+                  providePlanScope(fqn, recoveryState.instanceId),
+                  Effect.catchTag("ReadIdentityUnavailable", (error) =>
+                    isResolved(news) &&
+                    havePropsChanged(recoveryState.props, news)
+                      ? readCurrentProps().pipe(
+                          Effect.flatMap((current) =>
+                            current === undefined
+                              ? Effect.fail(error)
+                              : Effect.succeed(current),
+                          ),
+                        )
+                      : Effect.fail(error),
+                  ),
+                );
+                const accepted = yield* acceptObservedResource(attr, {
+                  adopt: resource.Adopt,
+                  message:
+                    `Cannot recover resource '${fqn}' (${resource.Type}): ` +
+                    "the cloud resource exists but ownership cannot be " +
+                    "proven. Re-run with `--adopt` (or wrap the effect " +
+                    "in `adopt(true)`) to take it over.",
+                  resourceType: resource.Type,
+                  logicalId: id,
+                });
+                if (accepted._tag === "accepted") {
+                  const recoveredProps = recoveredWithCurrentProps
+                    ? news
+                    : recoveryState.props;
+                  const recoveredAttr = accepted.attributes;
+                  if (recoveryState.status === "creating") {
+                    const recoveredCreating = {
+                      ...recoveryState,
+                      props: recoveredProps,
+                      attr: recoveredAttr,
+                    };
+                    if (!havePropsChanged(recoveredCreating.props, news)) {
+                      return Node<Create>({
+                        action: "create",
+                        props: news,
+                        state: recoveredCreating,
                       });
                     }
+                    oldState = {
+                      ...recoveredCreating,
+                      status: "created",
+                    };
+                  } else {
+                    const recoveredReplacing = {
+                      ...recoveryState,
+                      props: recoveredProps,
+                      attr: recoveredAttr,
+                    };
+                    oldState = havePropsChanged(recoveredReplacing.props, news)
+                      ? {
+                          ...recoveredReplacing,
+                          status: "replaced",
+                        }
+                      : recoveredReplacing;
                   }
-                  return Node<Create>({
-                    action: "create",
-                    props: news,
-                    state: { ...oldState, attr: stripUnowned(attr) },
-                  });
                 }
               }
             }
 
+            // The deleting recovery above rewrites that variant to creating,
+            // so normal diff mapping only receives states with required props.
+            const currentState: Exclude<ResourceState, DeletingResourceState> =
+              oldState;
+
             // Diff against whatever props represent the best-known current attempt.
             // For replacement recovery that means the top-level replacement props,
             // not the older generations stored under `old`.
-            const oldProps = oldState.props;
+            const oldProps = currentState.props;
 
             const diff = yield* asEffect(
               provider
@@ -888,13 +1252,13 @@ export const make = <A>(
                   id,
                   fqn,
                   olds: oldProps,
-                  instanceId: oldState.instanceId,
-                  output: oldState.attr,
+                  instanceId: currentState.instanceId,
+                  output: currentState.attr,
                   news,
                   oldBindings,
                   newBindings,
                 })
-                .pipe(providePlanScope(fqn, oldState.instanceId)),
+                .pipe(providePlanScope(fqn, currentState.instanceId)),
             ).pipe(
               Effect.map(
                 (diff) =>
@@ -927,14 +1291,68 @@ export const make = <A>(
               ),
             );
 
-            if (oldState.status === "creating") {
+            // A replacement destination can already exist independently of
+            // this stack. Probe it before Apply and route exact matches through
+            // adoption instead of letting reconcile either claim or overwrite
+            // the destination implicitly.
+            if (
+              diff.action === "replace" &&
+              provider.read &&
+              isResolved(news)
+            ) {
+              const replacementInstanceId = yield* generateInstanceId();
+              const replacement = yield* provider
+                .read({
+                  id,
+                  fqn,
+                  instanceId: replacementInstanceId,
+                  olds: news,
+                  output: undefined,
+                })
+                .pipe(providePlanScope(fqn, replacementInstanceId));
+              const accepted = yield* acceptObservedResource(replacement, {
+                adopt: resource.Adopt,
+                message:
+                  `Cannot replace resource '${fqn}' (${resource.Type}): ` +
+                  "the destination exists but ownership cannot be proven. " +
+                  "Re-run with `--adopt` (or wrap the effect in " +
+                  "`adopt(true)`) to take it over.",
+                resourceType: resource.Type,
+                logicalId: id,
+              });
+              if (accepted._tag === "accepted") {
+                return Node<Replace>({
+                  action: "replace",
+                  props: news,
+                  deleteFirst: diff.deleteFirst ?? false,
+                  state: {
+                    status: "replacing",
+                    fqn,
+                    logicalId: id,
+                    instanceId: replacementInstanceId,
+                    namespace: resource.Namespace,
+                    resourceType: resource.Type,
+                    props: news,
+                    attr: accepted.attributes,
+                    providerVersion: provider.version ?? 0,
+                    bindings: newBindings,
+                    downstream,
+                    old: currentState,
+                    deleteFirst: diff.deleteFirst ?? false,
+                    removalPolicy: resource.RemovalPolicy,
+                  },
+                });
+              }
+            }
+
+            if (currentState.status === "creating") {
               if (diff.action === "noop") {
                 // we're in the creating state and props are un-changed
                 // let's just continue where we left off
                 return Node<Create>({
                   action: "create",
                   props: news,
-                  state: oldState,
+                  state: currentState,
                 });
               } else if (diff.action === "update") {
                 // props have changed in a way that is updatable
@@ -943,7 +1361,7 @@ export const make = <A>(
                 return Node<Create>({
                   action: "create",
                   props: news,
-                  state: oldState,
+                  state: currentState,
                 });
               } else {
                 // props have changed in an incompatible way
@@ -953,10 +1371,10 @@ export const make = <A>(
                   action: "replace",
                   props: news,
                   deleteFirst: diff.deleteFirst ?? false,
-                  state: oldState,
+                  state: currentState,
                 });
               }
-            } else if (oldState.status === "updating") {
+            } else if (currentState.status === "updating") {
               // Updating already targets the live resource, so noop/update both mean
               // "finish the interrupted update". Only a replace diff escalates it
               // into a fresh replacement.
@@ -965,7 +1383,7 @@ export const make = <A>(
                 return Node<Update>({
                   action: "update",
                   props: news,
-                  state: oldState,
+                  state: currentState,
                 });
               } else {
                 // we started to update a resource but now believe we should replace it
@@ -975,10 +1393,10 @@ export const make = <A>(
                   props: news,
                   // TODO(sam): can Apply handle replacements when the oldState is UpdatingResourceState?
                   // -> or should we do a provider.read to try and reconcile back to UpdatedResourceState?
-                  state: oldState,
+                  state: currentState,
                 });
               }
-            } else if (oldState.status === "replacing") {
+            } else if (currentState.status === "replacing") {
               // The replacement candidate is still being created. Noop/update keep
               // driving the same generation; replace means that candidate itself is
               // now obsolete and must be wrapped in a new outer generation.
@@ -986,9 +1404,9 @@ export const make = <A>(
                 // this is the stable case - noop means just continue with the replacement
                 return Node<Replace>({
                   action: "replace",
-                  deleteFirst: oldState.deleteFirst,
+                  deleteFirst: currentState.deleteFirst,
                   props: news,
-                  state: oldState,
+                  state: currentState,
                 });
               } else if (diff.action === "update") {
                 // potential problem here - the props have changed since we tried to replace,
@@ -997,9 +1415,9 @@ export const make = <A>(
                 // the newly generated instanceId is intended to assist with this
                 return Node<Replace>({
                   action: "replace",
-                  deleteFirst: oldState.deleteFirst,
+                  deleteFirst: currentState.deleteFirst,
                   props: news,
-                  state: oldState,
+                  state: currentState,
                 });
               } else {
                 // The in-flight replacement candidate itself now needs replacement.
@@ -1008,12 +1426,12 @@ export const make = <A>(
                 return Node<Replace>({
                   restart: true,
                   action: "replace",
-                  deleteFirst: diff.deleteFirst ?? oldState.deleteFirst,
+                  deleteFirst: diff.deleteFirst ?? currentState.deleteFirst,
                   props: news,
-                  state: oldState,
+                  state: currentState,
                 });
               }
-            } else if (oldState.status === "replaced") {
+            } else if (currentState.status === "replaced") {
               // The new resource already exists. Noop means "just let GC finish",
               // update means "mutate the current replacement before GC finishes",
               // and replace means "the current replacement also became obsolete".
@@ -1021,9 +1439,9 @@ export const make = <A>(
                 // this is the stable case - noop means just continue cleaning up the replacement
                 return Node<Replace>({
                   action: "replace",
-                  deleteFirst: oldState.deleteFirst,
+                  deleteFirst: currentState.deleteFirst,
                   props: news,
-                  state: oldState,
+                  state: currentState,
                 });
               } else if (diff.action === "update") {
                 // the replacement has been created but now also needs to be updated
@@ -1033,7 +1451,7 @@ export const make = <A>(
                 return Node<Update>({
                   action: "update",
                   props: news,
-                  state: oldState,
+                  state: currentState,
                 });
               } else {
                 // Cleanup is still pending, but the current "new" resource has already
@@ -1042,41 +1460,29 @@ export const make = <A>(
                 return Node<Replace>({
                   restart: true,
                   action: "replace",
-                  deleteFirst: diff.deleteFirst ?? oldState.deleteFirst,
+                  deleteFirst: diff.deleteFirst ?? currentState.deleteFirst,
                   props: news,
-                  state: oldState,
+                  state: currentState,
                 });
               }
-            } else if (oldState.status === "deleting") {
-              // we're in a partially deleted state, it is unclear whether it was or was not deleted
-              // so continue by re-creating it with the same instanceId and desired props
-              return Node<Create>({
-                action: "create",
-                props: news,
-                state: {
-                  ...oldState,
-                  status: "creating",
-                  props: news,
-                },
-              });
             } else if (diff.action === "update") {
               // Stable created/updated resources follow the normal CRUD mapping.
               return Node<Update>({
                 action: "update",
                 props: news,
-                state: oldState,
+                state: currentState,
               });
             } else if (diff.action === "replace") {
               return Node<Replace>({
                 action: "replace",
                 props: news,
-                state: oldState,
+                state: currentState,
                 deleteFirst: diff?.deleteFirst ?? false,
               });
             } else {
               return Node<NoopUpdate>({
                 action: "noop",
-                state: oldState,
+                state: currentState,
               });
             }
           }),
@@ -1271,39 +1677,133 @@ export const make = <A>(
               fqn,
             });
             // Tasks are routed through `actionDeletions` above.
-            if (isActionState(persisted)) return;
-            const oldState = persisted as ResourceState | undefined;
-            if (oldState) {
+            if (persisted === undefined || isActionState(persisted)) return;
+            let oldState: ResourceState = persisted;
+            {
               const { logicalId } = parseFqn(fqn);
               const resourceType = oldState.resourceType;
               const provider = yield* findProviderByType(resourceType);
-              // NOTE: an attr-less row (interrupted create) is NOT recovered
-              // here. Apply's `deleteResource` performs the authoritative
-              // read-then-delete recovery — it also covers replaced-chain
-              // old generations that never pass through plan, and routes
-              // `Unowned` results away from `provider.delete`.
+              if (
+                oldState.status === "replaced" &&
+                oldState.old.status === "deleting" &&
+                oldState.old.removalPolicy !== "retain" &&
+                provider.read
+              ) {
+                const replacedState = oldState;
+                const deletingGeneration = replacedState.old;
+                if (deletingGeneration.props === undefined) {
+                  return yield* new ReadIdentityUnavailable({
+                    message: `Cannot resume replacement cleanup for '${fqn}' because persisted deleting props are unavailable`,
+                  });
+                }
+                const observed = yield* provider
+                  .read({
+                    id: logicalId,
+                    fqn,
+                    instanceId: deletingGeneration.instanceId,
+                    olds: deletingGeneration.props,
+                    output: undefined,
+                  })
+                  .pipe(providePlanScope(fqn, deletingGeneration.instanceId));
+                if (observed !== undefined && !isStateAttributes(observed)) {
+                  return yield* new ReadIdentityUnavailable({
+                    message: `Cannot resume replacement cleanup for '${fqn}' because provider attributes are not state-compatible`,
+                  });
+                }
+                const accepted = yield* acceptObservedResource(observed, {
+                  message:
+                    `Cannot resume replacement cleanup for '${fqn}' (${resourceType}): ` +
+                    "the old cloud identity exists but ownership cannot be " +
+                    "proven. Re-run with `--adopt` to delete it.",
+                  resourceType,
+                  logicalId,
+                });
+                const recoveredDeletingGeneration: DeletingResourceState = {
+                  ...deletingGeneration,
+                  status: "deleting",
+                  attr:
+                    accepted._tag === "accepted"
+                      ? accepted.attributes
+                      : undefined,
+                };
+                oldState = {
+                  ...replacedState,
+                  old: recoveredDeletingGeneration,
+                };
+              }
+              let deletionState: ResourceState = oldState;
+              if (
+                (oldState.attr === undefined ||
+                  oldState.status === "deleting") &&
+                oldState.removalPolicy !== "retain"
+              ) {
+                const readState = oldState;
+                if (readState.props === undefined) {
+                  return yield* new ReadIdentityUnavailable({
+                    message: `Cannot delete resource '${fqn}' because persisted deleting props are unavailable`,
+                  });
+                }
+                if (provider.read) {
+                  const observed = yield* provider
+                    .read({
+                      id: logicalId,
+                      fqn,
+                      instanceId: readState.instanceId,
+                      olds: readState.props,
+                      // A deleting-state snapshot no longer proves ownership:
+                      // deletion may have succeeded before state persistence,
+                      // followed by a foreign recreation at the same identity.
+                      output:
+                        readState.status === "deleting"
+                          ? undefined
+                          : readState.attr,
+                    })
+                    .pipe(providePlanScope(fqn, readState.instanceId));
+                  if (observed !== undefined && !isStateAttributes(observed)) {
+                    return yield* new ReadIdentityUnavailable({
+                      message: `Cannot delete resource '${fqn}' because provider attributes are not state-compatible`,
+                    });
+                  }
+                  const accepted = yield* acceptObservedResource(observed, {
+                    message:
+                      `Cannot delete resource '${fqn}' (${resourceType}): ` +
+                      "the cloud resource exists but ownership cannot be " +
+                      "proven. Re-run with `--adopt` to take it over.",
+                    resourceType,
+                    logicalId,
+                  });
+                  deletionState = withDeletionAttributes(
+                    oldState,
+                    accepted._tag === "accepted"
+                      ? accepted.attributes
+                      : undefined,
+                  );
+                } else if (oldState.attr === undefined) {
+                  deletionState = withDeletionAttributes(oldState, undefined);
+                }
+              }
               return [
                 fqn,
                 {
                   action: "delete",
-                  state: oldState,
+                  state: deletionState,
                   provider: provider,
                   resource: {
-                    Namespace: oldState.namespace,
+                    Namespace: deletionState.namespace,
                     FQN: fqn,
                     LogicalId: logicalId,
-                    Type: oldState.resourceType,
-                    Attributes: oldState.attr,
-                    Props: oldState.props,
+                    Type: deletionState.resourceType,
+                    Attributes: deletionState.attr,
+                    Props: deletionState.props,
                     Binding: undefined!,
                     Provider: Provider(resourceType),
-                    RemovalPolicy: oldState.removalPolicy,
+                    RemovalPolicy: deletionState.removalPolicy,
                     Adopt: undefined,
                     RuntimeContext: undefined!,
                     Providers: undefined,
                   } as ResourceLike,
                   downstream: oldDownstreamDependencies[fqn] ?? [],
-                  bindings: oldState.bindings.map((binding) => ({
+                  bindings: deletionState.bindings.map((binding) => ({
                     sid: binding.sid,
                     action: "delete" as const,
                     data: binding.data,

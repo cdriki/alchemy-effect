@@ -76,7 +76,7 @@ export interface UpdatingReourceState extends BaseResourceState {
   status: "updating";
   /** The new resource properties that are being (or have been) applied. */
   props: Props;
-  old: {
+  old?: {
     /** The old resource properties that have been successfully applied. */
     props: Props;
     /** List of Bindings attached to this Resource */
@@ -100,6 +100,8 @@ export interface DeletingResourceState extends BaseResourceState {
   status: "deleting";
   /** Attributes of the resource being deleted */
   attr: Attr | undefined;
+  /** Older replacement generations retained while this generation is deleted. */
+  replacementOld?: ReplacementOldResourceState;
 }
 
 export interface ReplacingResourceState extends BaseResourceState {

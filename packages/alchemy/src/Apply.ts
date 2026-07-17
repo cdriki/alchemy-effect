@@ -30,7 +30,7 @@ import {
   type Delete,
   type Plan,
 } from "./Plan.ts";
-import { findProviderByType } from "./Provider.ts";
+import { findProviderByType, ReadIdentityUnavailable } from "./Provider.ts";
 import type { ResourceBinding } from "./Resource.ts";
 import { Stack } from "./Stack.ts";
 import { Stage } from "./Stage.ts";
@@ -734,6 +734,20 @@ const executeNode = (
           any
         >;
 
+        const previousSnapshot = yield* Effect.gen(function* () {
+          if (node.state.status === "updating") {
+            if (node.state.old !== undefined) return node.state.old;
+            return yield* new ReadIdentityUnavailable({
+              message: `Cannot update resource '${fqn}' because the persisted updating ownership snapshot is unavailable`,
+            });
+          }
+          return {
+            props: node.state.props,
+            attr: node.state.attr,
+            bindings: node.state.bindings,
+          };
+        });
+
         yield* node.state.status === "replaced"
           ? commit<ReplacedResourceState>({
               // Keep the replacement wrapper intact while changing the live
@@ -755,19 +769,13 @@ const executeNode = (
               providerVersion: node.provider.version ?? 0,
               bindings: excludeDeletedBindings(node.bindings),
               downstream: node.downstream,
-              old:
-                node.state.status === "updating" ? node.state.old : node.state,
+              old: previousSnapshot,
               removalPolicy: node.resource.RemovalPolicy,
             });
 
         yield* report("updating");
 
-        const previousProps =
-          node.state.status === "created" ||
-          node.state.status === "updated" ||
-          node.state.status === "replaced"
-            ? node.state.props
-            : node.state.old.props;
+        const previousProps = previousSnapshot.props;
 
         // Providers receive the resolved binding payload for this exact pass, while
         // `previousProps` tells them what state the live resource is being updated from.
@@ -898,12 +906,17 @@ const executeNode = (
           Effect.gen(function* () {
             const retain = node.resource.RemovalPolicy === "retain";
             if (old.attr !== undefined && !retain) {
+              if (old.props === undefined) {
+                return yield* new ReadIdentityUnavailable({
+                  message: `Cannot replace resource '${fqn}' because persisted deleting props are unavailable`,
+                });
+              }
               yield* node.provider
                 .delete({
                   id: logicalId,
                   fqn,
                   instanceId: old.instanceId,
-                  olds: old.props as never,
+                  olds: old.props,
                   output: old.attr,
                   session: scopedSession,
                   bindings: [],
@@ -1644,14 +1657,14 @@ const collectGarbage = Effect.fn(function* (
         return yield* (deletions[fqn] ??= yield* Effect.cached(
           Effect.gen(function* () {
             yield* Effect.all(
-              downstream.map((dep) =>
-                dep !== fqn && dep in deletionGraph && !ancestors.has(dep)
-                  ? deleteResource(
-                      deletionGraph[dep] as Delete | ReplacedResourceState,
-                      nextAncestors,
-                    )
-                  : Effect.void,
-              ),
+              downstream.map((dep) => {
+                const dependency = deletionGraph[dep];
+                return dep !== fqn &&
+                  dependency !== undefined &&
+                  !ancestors.has(dep)
+                  ? deleteResource(dependency, nextAncestors)
+                  : Effect.void;
+              }),
               { concurrency: "unbounded" },
             );
 
@@ -1668,12 +1681,14 @@ const collectGarbage = Effect.fn(function* (
               }
             }
 
+            const replacedNode = isDeleteNode(node) ? undefined : node;
+
             // Honor `retain` for the old generation of a replacement, mirroring
             // the orphan-delete path above. Delete-node retain is already
             // handled with an early return; this guards the replaced
             // old-generation physical delete.
             const retainOldGeneration =
-              !isDeleteNode(node) && node.removalPolicy === "retain";
+              replacedNode?.removalPolicy === "retain";
 
             if (retainOldGeneration) {
               yield* scopedSession.note(
@@ -1751,13 +1766,56 @@ const collectGarbage = Effect.fn(function* (
               });
             }
 
+            if (
+              replacedNode !== undefined &&
+              attr !== undefined &&
+              !retainOldGeneration &&
+              replacedNode.old.status !== "deleting"
+            ) {
+              // Persist deletion intent before touching the old generation.
+              // If deletion succeeds but the later chain-pop commit fails, the
+              // next plan must re-read and adoption-gate this identity instead
+              // of trusting stale attributes and deleting a foreign recreation.
+              const deletingOld: DeletingResourceState = {
+                ...replacedNode.old,
+                status: "deleting",
+                props,
+                attr,
+                replacementOld:
+                  replacedNode.old.status === "replacing" ||
+                  replacedNode.old.status === "replaced"
+                    ? replacedNode.old.old
+                    : undefined,
+              };
+              yield* commit<ReplacedResourceState>({
+                status: "replaced",
+                fqn,
+                logicalId: replacedNode.logicalId,
+                instanceId: replacedNode.instanceId,
+                resourceType: replacedNode.resourceType,
+                props: replacedNode.props,
+                attr: replacedNode.attr,
+                providerVersion: replacedNode.providerVersion,
+                downstream: replacedNode.downstream,
+                bindings: excludeDeletedBindings(replacedNode.bindings),
+                old: deletingOld,
+                deleteFirst: replacedNode.deleteFirst,
+                removalPolicy: replacedNode.removalPolicy,
+              });
+            }
+
             if (attr !== undefined && !retainOldGeneration) {
+              if (props === undefined) {
+                return yield* new ReadIdentityUnavailable({
+                  message: `Cannot delete resource '${fqn}' because persisted deleting props are unavailable`,
+                });
+              }
               yield* provider
                 .delete({
                   id: logicalId,
                   fqn,
                   instanceId,
-                  olds: props as never,
+                  olds: props,
                   output: attr,
                   session: scopedSession,
                   bindings: [],
@@ -1773,7 +1831,7 @@ const collectGarbage = Effect.fn(function* (
                 );
             }
 
-            if (isDeleteNode(node)) {
+            if (replacedNode === undefined) {
               yield* state.delete({
                 stack: stackName,
                 stage,
@@ -1784,27 +1842,31 @@ const collectGarbage = Effect.fn(function* (
               if (!retainOldGeneration) {
                 yield* scopedSession.note("Cleaning up replaced resource...");
               }
-              if (
-                node.old.status === "replacing" ||
-                node.old.status === "replaced"
-              ) {
+              const nestedOld =
+                replacedNode.old.status === "deleting"
+                  ? replacedNode.old.replacementOld
+                  : replacedNode.old.status === "replacing" ||
+                      replacedNode.old.status === "replaced"
+                    ? replacedNode.old.old
+                    : undefined;
+              if (nestedOld) {
                 // We only deleted the outermost old generation. A nested replacement
                 // chain still exists, so stay in `replaced` and pop the chain forward
                 // one level. The outer loop will pick this resource up again.
                 yield* commit<ReplacedResourceState>({
                   status: "replaced",
                   fqn,
-                  logicalId: node.logicalId,
-                  instanceId: node.instanceId,
-                  resourceType: node.resourceType,
-                  props: node.props,
-                  attr: node.attr,
-                  providerVersion: node.providerVersion,
-                  downstream: node.downstream,
-                  bindings: excludeDeletedBindings(node.bindings),
-                  old: node.old.old,
-                  deleteFirst: node.deleteFirst,
-                  removalPolicy: node.removalPolicy,
+                  logicalId: replacedNode.logicalId,
+                  instanceId: replacedNode.instanceId,
+                  resourceType: replacedNode.resourceType,
+                  props: replacedNode.props,
+                  attr: replacedNode.attr,
+                  providerVersion: replacedNode.providerVersion,
+                  downstream: replacedNode.downstream,
+                  bindings: excludeDeletedBindings(replacedNode.bindings),
+                  old: nestedOld,
+                  deleteFirst: replacedNode.deleteFirst,
+                  removalPolicy: replacedNode.removalPolicy,
                 });
               } else {
                 // The old chain is fully drained, so the current replacement is now
@@ -1812,15 +1874,15 @@ const collectGarbage = Effect.fn(function* (
                 yield* commit<CreatedResourceState>({
                   status: "created",
                   fqn,
-                  logicalId: node.logicalId,
-                  instanceId: node.instanceId,
-                  resourceType: node.resourceType,
-                  props: node.props,
-                  attr: node.attr,
-                  providerVersion: node.providerVersion,
-                  downstream: node.downstream,
-                  bindings: excludeDeletedBindings(node.bindings),
-                  removalPolicy: node.removalPolicy,
+                  logicalId: replacedNode.logicalId,
+                  instanceId: replacedNode.instanceId,
+                  resourceType: replacedNode.resourceType,
+                  props: replacedNode.props,
+                  attr: replacedNode.attr,
+                  providerVersion: replacedNode.providerVersion,
+                  downstream: replacedNode.downstream,
+                  bindings: excludeDeletedBindings(replacedNode.bindings),
+                  removalPolicy: replacedNode.removalPolicy,
                 });
               }
               yield* scopedSession.note(
@@ -1841,31 +1903,52 @@ const collectGarbage = Effect.fn(function* (
     );
   });
 
-  // The first pass handles both planned deletions and any top-level replaced
-  // resources already present in state. Later passes only drain replacement
-  // chains that were re-committed as `replaced` while deleting older generations.
-  let first = true;
+  // Planned deletion of a replaced resource must wait until its old-generation
+  // chain is drained; otherwise deleting the current generation would discard
+  // the only persisted references to the older ones.
+  const pendingPlanDeletions = { ...plan.deletions };
+  const usedPlanRecoveryState = new Set<string>();
   while (true) {
     const remainingReplacedResources = yield* state.getReplacedResources({
       stack: stackName,
       stage,
     });
-    if (!first && remainingReplacedResources.length === 0) {
+    const remaining: Record<string, ReplacedResourceState> = Object.fromEntries(
+      remainingReplacedResources.map(
+        (replaced): [string, ReplacedResourceState] => {
+          const planned = pendingPlanDeletions[replaced.fqn];
+          const plannedReplacement =
+            planned?.state.status === "replaced" ? planned.state : undefined;
+          if (
+            plannedReplacement !== undefined &&
+            !usedPlanRecoveryState.has(replaced.fqn)
+          ) {
+            usedPlanRecoveryState.add(replaced.fqn);
+            return [replaced.fqn, plannedReplacement];
+          }
+          return [replaced.fqn, replaced];
+        },
+      ),
+    );
+    const readyPlanDeletions: Record<string, Delete> = Object.fromEntries(
+      Object.entries(pendingPlanDeletions).filter(
+        (entry): entry is [string, Delete] =>
+          entry[1] !== undefined && !(entry[0] in remaining),
+      ),
+    );
+    if (
+      remainingReplacedResources.length === 0 &&
+      Object.keys(readyPlanDeletions).length === 0
+    ) {
       break;
     }
     yield* deleteGraph({
-      // Orphan/resource deletions from the current plan should only run once.
-      ...(first ? plan.deletions : {}),
-      ...Object.fromEntries(
-        remainingReplacedResources.map((replaced) => [
-          // Key by the persisted FQN (not a recomputed one) so logical IDs
-          // containing the FQN separator round-trip correctly.
-          replaced.fqn,
-          replaced,
-        ]),
-      ),
+      ...readyPlanDeletions,
+      ...remaining,
     });
-    first = false;
+    for (const fqn of Object.keys(readyPlanDeletions)) {
+      delete pendingPlanDeletions[fqn];
+    }
   }
 });
 

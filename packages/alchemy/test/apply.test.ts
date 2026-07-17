@@ -1,4 +1,4 @@
-import { adopt, Unowned } from "@/AdoptPolicy";
+import { adopt, OwnedBySomeoneElse, Unowned } from "@/AdoptPolicy";
 import { Cli } from "@/Cli/Cli";
 import * as Namespace from "@/Namespace.ts";
 import * as Output from "@/Output";
@@ -10,6 +10,8 @@ import {
   type ReplacedResourceState,
   type ReplacingResourceState,
   type ResourceState,
+  type UpdatingReourceState,
+  isResourceState,
   State,
 } from "@/State";
 import * as Test from "@/Test/Alchemy";
@@ -19,6 +21,7 @@ import * as Cause from "effect/Cause";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import {
   AliasedWidget,
@@ -58,6 +61,31 @@ const listState = Effect.fn(function* () {
   return yield* state.list({ stack: stk.name, stage: stk.stage });
 });
 
+const setLegacyUpdatingWithoutOld = Effect.fn(function* (resourceId: string) {
+  const state = yield* yield* State;
+  const stk = yield* Stack;
+  const current = yield* state.get({
+    stack: stk.name,
+    stage: stk.stage,
+    fqn: resourceId,
+  });
+  if (!isResourceState(current) || !current.props || !current.attr) {
+    return yield* Effect.fail(new Error("Resource state is incomplete"));
+  }
+  yield* state.set({
+    stack: stk.name,
+    stage: stk.stage,
+    fqn: resourceId,
+    value: {
+      ...current,
+      status: "updating",
+      props: current.props,
+      attr: current.attr,
+      old: undefined,
+    } satisfies UpdatingReourceState,
+  });
+});
+
 const expectConvergedStatus = (status: ResourceState["status"] | undefined) => {
   expect(["created", "updated"]).toContain(status);
 };
@@ -87,6 +115,10 @@ const hook =
   (hooks?: {
     create?: (id: string, props: TestResourceProps) => Effect.Effect<void, any>;
     update?: (id: string, props: TestResourceProps) => Effect.Effect<void, any>;
+    reconcile?: (input: {
+      olds: TestResourceProps | undefined;
+      output: TestResource["Attributes"] | undefined;
+    }) => Effect.Effect<void, any>;
     delete?: (id: string) => Effect.Effect<void, any>;
     read?: (id: string) => Effect.Effect<any, any>;
   }) =>
@@ -1944,6 +1976,126 @@ describe("from creating state", () => {
 });
 
 describe("from updating state", () => {
+  test.provider(
+    "legacy updating without old completes after ownership-proven read",
+    (stack) =>
+      Effect.gen(function* () {
+        yield* Effect.gen(function* () {
+          yield* TestResource("A", { string: "old-value" });
+        }).pipe(stack.deploy);
+        const baseline = (yield* getState("A"))?.attr;
+        if (baseline === undefined) {
+          return yield* Effect.fail(new Error("Missing baseline attributes"));
+        }
+        yield* setLegacyUpdatingWithoutOld("A");
+
+        let updatedValue: string | undefined;
+        const reconcileInputs: {
+          olds: TestResourceProps | undefined;
+          output: TestResource["Attributes"] | undefined;
+        }[] = [];
+        const output = yield* Effect.gen(function* () {
+          const A = yield* TestResource("A", { string: "new-value" });
+          return A.string;
+        }).pipe(
+          stack.deploy,
+          hook({
+            read: () => Effect.succeed(baseline),
+            reconcile: (input) =>
+              Effect.sync(() => {
+                reconcileInputs.push(input);
+              }),
+            update: (_id, props) =>
+              Effect.sync(() => {
+                updatedValue = props.string;
+              }),
+          }),
+        );
+
+        expect(updatedValue).toBe("new-value");
+        expect(reconcileInputs).toEqual([
+          {
+            olds: { string: "old-value" },
+            output: baseline,
+          },
+        ]);
+        expect(output).toBe("new-value");
+        expect((yield* getState("A"))?.status).toBe("updated");
+      }),
+  );
+
+  test.provider(
+    "legacy updating without old blocks an unowned occupant",
+    (stack) =>
+      Effect.gen(function* () {
+        yield* Effect.gen(function* () {
+          yield* TestResource("A", { string: "old-value" });
+        }).pipe(stack.deploy);
+        const baseline = (yield* getState("A"))?.attr;
+        if (baseline === undefined) {
+          return yield* Effect.fail(new Error("Missing baseline attributes"));
+        }
+        yield* setLegacyUpdatingWithoutOld("A");
+
+        let updated = false;
+        const exit = yield* Effect.gen(function* () {
+          yield* TestResource("A", { string: "new-value" });
+        }).pipe(
+          stack.deploy,
+          hook({
+            read: () =>
+              Effect.succeed(Unowned({ ...baseline, string: "foreign" })),
+            update: () =>
+              Effect.sync(() => {
+                updated = true;
+              }),
+          }),
+          Effect.exit,
+        );
+
+        expect(updated).toBe(false);
+        expect(Exit.isFailure(exit)).toBe(true);
+        if (Exit.isFailure(exit)) {
+          const error = Cause.findErrorOption(exit.cause);
+          expect(Option.isSome(error)).toBe(true);
+          if (Option.isSome(error)) {
+            expect(error.value).toBeInstanceOf(OwnedBySomeoneElse);
+          }
+        }
+      }),
+  );
+
+  test.provider(
+    "legacy updating without old fails typed when identity is missing",
+    (stack) =>
+      Effect.gen(function* () {
+        yield* Effect.gen(function* () {
+          yield* TestResource("A", { string: "old-value" });
+        }).pipe(stack.deploy);
+        yield* setLegacyUpdatingWithoutOld("A");
+
+        const exit = yield* Effect.gen(function* () {
+          yield* TestResource("A", { string: "new-value" });
+        }).pipe(
+          stack.deploy,
+          hook({ read: () => Effect.succeed(undefined) }),
+          Effect.exit,
+        );
+
+        expect(Exit.isFailure(exit)).toBe(true);
+        if (Exit.isFailure(exit)) {
+          const error = Cause.findErrorOption(exit.cause);
+          expect(Option.isSome(error)).toBe(true);
+          if (Option.isSome(error)) {
+            expect(error.value).toBeInstanceOf(
+              Provider.ReadIdentityUnavailable,
+            );
+            expect(error.value).not.toBeInstanceOf(TypeError);
+          }
+        }
+      }),
+  );
+
   test.provider("continue updating when props unchanged", (stack) =>
     Effect.gen(function* () {
       yield* Effect.gen(function* () {
@@ -2186,7 +2338,7 @@ describe("from replaced state", () => {
       const AState = yield* getState<ReplacedResourceState>("A");
       expect(AState?.status).toEqual("replaced");
       expect(AState?.old).toMatchObject({
-        status: "created",
+        status: "deleting",
         props: {
           replaceString: "test-string",
         },
@@ -2228,7 +2380,9 @@ describe("from replaced state", () => {
         );
         const state = yield* getState<ReplacedResourceState>("A");
         expect(state?.status).toEqual("replaced");
-        expect(state?.old?.status).toEqual("created");
+        // Deletion intent is persisted before provider.delete so retries must
+        // re-establish ownership instead of trusting stale old attributes.
+        expect(state?.old?.status).toEqual("deleting");
 
         // 3. Change props again (updatable change) - should update the replacement then cleanup
         const output = yield* Effect.gen(function* () {

@@ -3,9 +3,11 @@ import {
   wrapRpcHandlers,
   type RpcWrapped,
 } from "@/Local/RpcSerialization.ts";
+import { Unowned } from "@/AdoptPolicy.ts";
 import * as Output from "@/Output.ts";
 import { describe, expect, it } from "alchemy-test";
 import * as Cause from "effect/Cause";
+import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Redacted from "effect/Redacted";
@@ -44,6 +46,11 @@ const roundTrip = <T extends Record<string, any>>(
   ) as RpcWrapped<T>;
   return unwrapRpcHandlers<T>(piped, streamKeys) as T;
 };
+
+class TaggedFailure extends Data.TaggedError("TaggedFailure")<{
+  message: string;
+  detail: string;
+}> {}
 
 describe("Local.RpcSerialization", () => {
   describe("argument serialization", () => {
@@ -145,6 +152,32 @@ describe("Local.RpcSerialization", () => {
       }),
     );
 
+    it.effect("preserves Unowned success values", () =>
+      Effect.gen(function* () {
+        const handlers = {
+          read: () => Effect.succeed(Unowned({ id: "foreign" })),
+        };
+        const result = yield* roundTrip(handlers).read();
+        expect(result.id).toBe("foreign");
+        expect(Unowned.is(result)).toBe(true);
+      }),
+    );
+
+    it.effect(
+      "does not brand success values that resemble the wire payload",
+      () =>
+        Effect.gen(function* () {
+          const value = {
+            _tag: "Unowned",
+            attributes: { id: "ordinary" },
+          } satisfies { _tag: "Unowned"; attributes: { id: string } };
+          const handlers = { read: () => Effect.succeed(value) };
+          const result = yield* roundTrip(handlers).read();
+          expect(result).toEqual(value);
+          expect(Unowned.is(result)).toBe(false);
+        }),
+    );
+
     it.effect("propagates Fail (typed error)", () =>
       Effect.gen(function* () {
         const handlers = {
@@ -161,6 +194,33 @@ describe("Local.RpcSerialization", () => {
             expect(found.value).toEqual({ _tag: "Boom", msg: "kaboom" });
           }
         }
+      }),
+    );
+
+    it.effect("preserves tagged Error failures", () =>
+      Effect.gen(function* () {
+        const handlers = {
+          boom: () =>
+            Effect.fail(
+              new TaggedFailure({ message: "kaboom", detail: "preserved" }),
+            ),
+        };
+        const failure = yield* roundTrip(handlers)
+          .boom()
+          .pipe(
+            Effect.catchTag("TaggedFailure", (error) =>
+              Effect.succeed({
+                detail: error.detail,
+                message: error.message,
+                name: error.name,
+                stack: error.stack,
+              }),
+            ),
+          );
+        expect(failure.detail).toBe("preserved");
+        expect(failure.message).toBe("kaboom");
+        expect(failure.name).toBe("TaggedFailure");
+        expect(failure.stack).toContain("kaboom");
       }),
     );
 

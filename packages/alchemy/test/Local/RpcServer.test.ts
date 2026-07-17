@@ -1,4 +1,5 @@
 import { unwrapRpcHandlers } from "@/Local/RpcSerialization.ts";
+import { Unowned } from "@/AdoptPolicy.ts";
 import type { RpcProxyApi } from "@/Local/RpcServer.ts";
 import { PlatformServices } from "@/Util/PlatformServices.ts";
 import { assert, describe, expect, it } from "alchemy-test";
@@ -52,7 +53,7 @@ for (const runtime of runtimes()) {
       });
 
       it.live(
-        "prints the RPC address marker on stdout and accepts /parent + session connections",
+        "accepts remote provider calls and preserves typed failures",
         () =>
           Effect.gen(function* () {
             const proc = yield* launch;
@@ -88,10 +89,37 @@ for (const runtime of runtimes()) {
               const provider = await stub.getProvider("Test.Echo");
               const handlers = unwrapRpcHandlers(provider as any) as {
                 echo: (msg: string) => Effect.Effect<string>;
+                read: () => Effect.Effect<
+                  never,
+                  {
+                    _tag: "ReadIdentityUnavailable";
+                    message: string;
+                  }
+                >;
+                readUnowned: () => Effect.Effect<{ id: string }>;
               };
-              return await Effect.runPromise(handlers.echo("hello"));
+              const echo = await Effect.runPromise(handlers.echo("hello"));
+              const unowned = await Effect.runPromise(handlers.readUnowned());
+              const identityFailure = await Effect.runPromise(
+                handlers
+                  .read()
+                  .pipe(
+                    Effect.catchTag("ReadIdentityUnavailable", (error) =>
+                      Effect.succeed(error.message),
+                    ),
+                  ),
+              );
+              return { echo, identityFailure, unowned };
             });
-            expect(result).toBe("echo:hello");
+            expect(Object.keys(result).sort()).toEqual([
+              "echo",
+              "identityFailure",
+              "unowned",
+            ]);
+            expect(result.echo).toBe("echo:hello");
+            expect(result.identityFailure).toBe("remote identity unavailable");
+            expect(result.unowned.id).toBe("remote-foreign");
+            expect(Unowned.is(result.unowned)).toBe(true);
 
             // Closing the parent ws should cause the child to exit promptly.
             yield* Effect.sync(() => parent.close());

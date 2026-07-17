@@ -337,6 +337,10 @@ export class TestResourceHooks extends Context.Service<
   {
     create?: (id: string, props: TestResourceProps) => Effect.Effect<void, any>;
     update?: (id: string, props: TestResourceProps) => Effect.Effect<void, any>;
+    reconcile?: (input: {
+      olds: TestResourceProps | undefined;
+      output: TestResource["Attributes"] | undefined;
+    }) => Effect.Effect<void, any>;
     delete?: (id: string) => Effect.Effect<void, any>;
     /**
      * If provided, invoked from a binding-aware provider's `diff` with the
@@ -413,10 +417,13 @@ export const testResourceProvider = () =>
               }
             : undefined;
         }),
-        reconcile: Effect.fn(function* ({ id, news = {}, olds }) {
+        reconcile: Effect.fn(function* ({ id, news = {}, olds, output }) {
           const hooks = Option.getOrUndefined(
             yield* Effect.serviceOption(TestResourceHooks),
           );
+          if (hooks?.reconcile) {
+            yield* hooks.reconcile({ olds, output });
+          }
           // Branch on `olds` (engine's create-vs-update intent), not
           // `output` — replacements arrive with a precreate stub in
           // `output` but `olds === undefined`.
