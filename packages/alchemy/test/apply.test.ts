@@ -1747,7 +1747,8 @@ describe("from creating state", () => {
   // for such rows and drop the state, silently orphaning the physical
   // resource. The engine now read-then-deletes: `provider.read` recovers
   // the attributes from the persisted props (deterministic physical name),
-  // and only a confirmed-missing or Unowned resource skips the delete.
+  // a confirmed-missing resource skips the delete, while an Unowned result
+  // fails before state is changed unless adoption is explicitly enabled.
 
   test.provider(
     "destroy deletes the recovered physical resource of an attr-less creating row",
@@ -1779,7 +1780,7 @@ describe("from creating state", () => {
   );
 
   test.provider(
-    "destroy never deletes a recovered resource that is Unowned",
+    "destroy preserves state when recovery finds an Unowned resource",
     (stack) =>
       Effect.gen(function* () {
         yield* Effect.gen(function* () {
@@ -1790,7 +1791,7 @@ describe("from creating state", () => {
         expect((yield* getState("A"))?.status).toEqual("creating");
 
         const deleted: string[] = [];
-        yield* stack.destroy().pipe(
+        const exit = yield* stack.destroy().pipe(
           hook({
             // The physical name exists but belongs to someone else — our
             // interrupted create actually lost a name race (or died before
@@ -1798,10 +1799,37 @@ describe("from creating state", () => {
             read: () => Effect.succeed(Unowned({ string: "foreign" })),
             delete: (id) => Effect.sync(() => void deleted.push(id)),
           }),
+          Effect.exit,
         );
 
-        // Foreign resources are left in place; only our state is dropped.
+        expect(Exit.isFailure(exit)).toBe(true);
+        if (Exit.isFailure(exit)) {
+          const reason = exit.cause.reasons.find(Cause.isFailReason);
+          expect(reason?.error).toBeInstanceOf(OwnedBySomeoneElse);
+        }
         expect(deleted).toEqual([]);
+        expect((yield* getState("A"))?.status).toBe("creating");
+      }),
+  );
+
+  test.provider(
+    "destroy adopts an Unowned resource recovered from an attr-less creating row",
+    (stack) =>
+      Effect.gen(function* () {
+        yield* Effect.gen(function* () {
+          yield* TestResource("A", { string: "test-string" });
+        }).pipe(stack.deploy, hook());
+
+        const deleted: string[] = [];
+        yield* stack.destroy().pipe(
+          hook({
+            read: () => Effect.succeed(Unowned({ string: "foreign" })),
+            delete: (id) => Effect.sync(() => void deleted.push(id)),
+          }),
+          adopt(true),
+        );
+
+        expect(deleted).toEqual(["A"]);
         expect(yield* getState("A")).toBeUndefined();
       }),
   );
@@ -1908,6 +1936,76 @@ describe("from creating state", () => {
         expect(
           ((yield* getState("A"))?.attr as TestResourceProps)?.replaceString,
         ).toEqual("new");
+      }),
+  );
+
+  test.provider(
+    "replacement attempt preserves attr-less creating state when recovery is Unowned",
+    (stack) =>
+      Effect.gen(function* () {
+        yield* Effect.gen(function* () {
+          yield* TestResource("A", { replaceString: "original" });
+        }).pipe(stack.deploy, hook());
+
+        let reads = 0;
+        const deleted: string[] = [];
+        const exit = yield* Effect.gen(function* () {
+          yield* TestResource("A", { replaceString: "new" });
+        }).pipe(
+          stack.deploy,
+          hook({
+            read: () =>
+              Effect.sync(() => ++reads).pipe(
+                Effect.map((n) =>
+                  n === 1 ? undefined : Unowned({ replaceString: "original" }),
+                ),
+              ),
+            delete: (id) => Effect.sync(() => void deleted.push(id)),
+          }),
+          Effect.exit,
+        );
+
+        expect(Exit.isFailure(exit)).toBe(true);
+        if (Exit.isFailure(exit)) {
+          const reason = exit.cause.reasons.find(Cause.isFailReason);
+          expect(reason?.error).toBeInstanceOf(OwnedBySomeoneElse);
+        }
+        expect(deleted).toEqual([]);
+        const persisted = yield* getState<CreatingResourceState>("A");
+        expect(persisted?.status).toBe("creating");
+        expect(persisted?.props).toEqual({ replaceString: "original" });
+        expect(persisted?.attr).toBeUndefined();
+      }),
+  );
+
+  test.provider(
+    "replacement drain honors resource-scoped adopt for recovered old generation",
+    (stack) =>
+      Effect.gen(function* () {
+        yield* Effect.gen(function* () {
+          yield* TestResource("A", { replaceString: "original" });
+        }).pipe(stack.deploy, hook());
+
+        let reads = 0;
+        const deleted: string[] = [];
+        yield* Effect.gen(function* () {
+          yield* TestResource("A", { replaceString: "new" });
+        }).pipe(
+          adopt(true),
+          stack.deploy,
+          hook({
+            read: () =>
+              Effect.sync(() => ++reads).pipe(
+                Effect.map((n) =>
+                  n === 1 ? undefined : Unowned({ replaceString: "original" }),
+                ),
+              ),
+            delete: (id) => Effect.sync(() => void deleted.push(id)),
+          }),
+        );
+
+        expect(deleted).toEqual(["A"]);
+        expect((yield* getState("A"))?.status).toBe("created");
       }),
   );
 

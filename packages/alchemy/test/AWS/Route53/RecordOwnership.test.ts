@@ -2183,6 +2183,34 @@ describe.sequential("Route53 collision-safe ownership", () => {
   );
 
   engineTest.provider(
+    "Route53 record ownership: apply-time deletion recovery fails closed",
+    (stack) =>
+      Effect.gen(function* () {
+        yield* stack.destroy();
+        yield* stack.deploy(Record("ApiRecord", basicProps));
+        engineMock.changes.splice(0);
+        yield* markRecordDeleting(stack.name);
+        yield* engineMock.queueListResponses({
+          ResourceRecordSets: [],
+          IsTruncated: false,
+          MaxItems: 300,
+        });
+
+        const collision = yield* stack.destroy().pipe(
+          Effect.as(undefined),
+          Effect.catchCause((cause) => Effect.succeed(findOwnedError(cause))),
+        );
+
+        expect(collision).toBeInstanceOf(OwnedBySomeoneElse);
+        expect(engineMock.changes).toEqual([]);
+        expect(engineMock.recordSets).toHaveLength(1);
+
+        yield* stack.destroy().pipe(adopt(true));
+        expect(engineMock.recordSets).toEqual([]);
+      }),
+  );
+
+  engineTest.provider(
     "Route53 record ownership: interrupted deletion redeploy requires adoption",
     (stack) =>
       Effect.gen(function* () {

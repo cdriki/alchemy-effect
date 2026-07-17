@@ -5,7 +5,13 @@ import * as Option from "effect/Option";
 import type { Simplify } from "effect/Types";
 import type { ActionLike } from "./Action.ts";
 import { makeResolveContext } from "./ActionRuntimeContext.ts";
-import { stripUnowned, Unowned } from "./AdoptPolicy.ts";
+import { AlchemyContext } from "./AlchemyContext.ts";
+import {
+  AdoptPolicy,
+  OwnedBySomeoneElse,
+  stripUnowned,
+  Unowned,
+} from "./AdoptPolicy.ts";
 import { RuntimeContext } from "./RuntimeContext.ts";
 import {
   Artifacts,
@@ -1534,6 +1540,16 @@ const collectGarbage = Effect.fn(function* (
   const stackName = stack.name;
   const stage = yield* Stage;
 
+  const shouldAdopt = Effect.gen(function* () {
+    const fromService = yield* Effect.serviceOption(AdoptPolicy);
+    if (Option.isSome(fromService)) return fromService.value;
+    const ctx = yield* Effect.serviceOption(AlchemyContext);
+    return Option.match(ctx, {
+      onNone: () => false,
+      onSome: (value) => value.adopt,
+    });
+  });
+
   // Task deletions are pure state drops — no body is invoked. Run them in
   // parallel before resource GC; tasks never have provider-side dependencies
   // to wait on.
@@ -1707,8 +1723,7 @@ const collectGarbage = Effect.fn(function* (
             //   - plain attrs    → exists and is ours; proceed to delete
             //   - Unowned(attrs) → exists but is NOT ours (e.g. our create
             //                      actually lost a name race, or died before
-            //                      stamping ownership) — never delete a
-            //                      foreign resource; drop our state and say so
+            //                      stamping ownership) — require adoption
             //   - undefined      → nothing exists; dropping state is safe
             if (attr === undefined && !retainOldGeneration) {
               if (provider.read) {
@@ -1719,6 +1734,7 @@ const collectGarbage = Effect.fn(function* (
                     instanceId,
                     olds: props as never,
                     output: undefined,
+                    recovery: true,
                   })
                   .pipe(
                     instrumentLifecycle(
@@ -1731,14 +1747,23 @@ const collectGarbage = Effect.fn(function* (
                   );
                 if (recovered !== undefined) {
                   if (Unowned.is(recovered)) {
-                    yield* scopedSession.note(
-                      "Resource exists in the cloud but is not owned by this " +
-                        "stack — leaving it in place (re-deploy with --adopt " +
-                        "to take ownership, then destroy).",
-                    );
-                  } else {
-                    attr = stripUnowned(recovered as Record<string, any>);
+                    const resourceAdopt = isDeleteNode(node)
+                      ? node.resource.Adopt
+                      : plan.resources[fqn]?.resource.Adopt;
+                    const adoptThis = resourceAdopt ?? (yield* shouldAdopt);
+                    if (!adoptThis) {
+                      return yield* new OwnedBySomeoneElse({
+                        message:
+                          `Cannot delete recovered resource '${fqn}' (${resourceType}): ` +
+                          "the cloud resource exists but ownership cannot be " +
+                          "proven. Re-run with `--adopt` (or wrap the effect " +
+                          "in `adopt(true)`) to delete it.",
+                        resourceType,
+                        logicalId,
+                      });
+                    }
                   }
+                  attr = stripUnowned(recovered as Record<string, any>);
                 }
               } else {
                 yield* scopedSession.note(

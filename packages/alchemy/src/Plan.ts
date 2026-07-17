@@ -1703,6 +1703,7 @@ export const make = <A>(
                     instanceId: deletingGeneration.instanceId,
                     olds: deletingGeneration.props,
                     output: undefined,
+                    recovery: true,
                   })
                   .pipe(providePlanScope(fqn, deletingGeneration.instanceId));
                 if (observed !== undefined && !isStateAttributes(observed)) {
@@ -1733,8 +1734,9 @@ export const make = <A>(
               }
               let deletionState: ResourceState = oldState;
               if (
-                (oldState.attr === undefined ||
-                  oldState.status === "deleting") &&
+                (oldState.status === "deleting" ||
+                  (oldState.attr === undefined &&
+                    oldState.status !== "creating")) &&
                 oldState.removalPolicy !== "retain"
               ) {
                 const readState = oldState;
@@ -1757,6 +1759,7 @@ export const make = <A>(
                         readState.status === "deleting"
                           ? undefined
                           : readState.attr,
+                      recovery: true,
                     })
                     .pipe(providePlanScope(fqn, readState.instanceId));
                   if (observed !== undefined && !isStateAttributes(observed)) {
