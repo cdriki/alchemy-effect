@@ -121,7 +121,7 @@ A linear five-part walkthrough from zero to a tested, locally-developed, CI-depl
 ## Cloudflare — Compute
 
 - [Accept WebSockets](https://alchemy.run/cloudflare/compute/hibernatable-websockets) — Accept WebSocket connections in a Durable Object, broadcast between peers, and survive Cloudflare's hibernation.
-- [Bind to another Worker's Durable Object](https://alchemy.run/cloudflare/compute/cross-worker-durable-object) — Share a Durable Object across multiple Workers — one Worker hosts the runtime, others bind to it by scriptName for a typed RPC stub.
+- [Bind to another Worker's Durable Object](https://alchemy.run/cloudflare/compute/cross-worker-durable-object) — Share a Durable Object across multiple Workers — one Worker hosts the runtime, others bind to it by scriptName for a typed RPC stub — and move the host later with the data intact.
 - [Add a Workflow](https://alchemy.run/cloudflare/compute/add-a-workflow) — Orchestrate durable, multi-step work with Cloudflare Workflows — automatic retries, replayable steps, and at-least-once delivery.
 - [Run a Container](https://alchemy.run/cloudflare/compute/run-a-container) — Run a long-lived container alongside a Durable Object, expose RPC methods, and proxy HTTP requests to ports inside the container.
 - [Rate limiting](https://alchemy.run/cloudflare/compute/rate-limiting) — Throttle requests inside a Worker with Cloudflare's Rate Limiting binding — declare the limit on the binding, count arbitrary keys at runtime, handle failures as typed errors.
@@ -131,6 +131,7 @@ A linear five-part walkthrough from zero to a tested, locally-developed, CI-depl
 - [Workers for Platforms](https://alchemy.run/cloudflare/compute/workers-for-platforms) — Run your customers' Workers in your own account — create a dispatch namespace, upload user Workers into it, and route requests from a platform Worker with the Get binding.
 - [Containers](https://alchemy.run/cloudflare/compute/containers) — Cloudflare Containers run long-lived processes beside a Durable Object — declare a typed container class, implement its runtime in a separate file, and alchemy builds the image, pushes it, and wires the DO pairing.
 - [Durable Objects](https://alchemy.run/cloudflare/compute/durable-objects) — Durable Objects are globally-unique stateful instances with transactional storage — define one as an Effect, persist state per key, expose typed RPC methods, and stream values back to the caller.
+- [Python Workers](https://alchemy.run/cloudflare/compute/python-workers) — Deploy Cloudflare Python Workers by pointing main at a .py file — alchemy uploads the modules, vendors pyproject.toml dependencies with uv, and serves them locally through workerd's built-in Pyodide.
 - [Workers](https://alchemy.run/cloudflare/compute/workers) — Cloudflare Workers are the compute runtime of every alchemy app — define infrastructure and runtime behavior in one Effect program, bind resources with full type safety, and call other Workers over schemaless RPC.
 - [Workflows](https://alchemy.run/cloudflare/compute/workflows) — Cloudflare Workflows run durable multi-step jobs — define a typed workflow class, checkpoint steps with task and sleep, trigger instances from a Worker, and poll status until completion.
 
@@ -178,6 +179,7 @@ A linear five-part walkthrough from zero to a tested, locally-developed, CI-depl
 
 ## Cloudflare — AI
 
+- [Run Workers AI models](https://alchemy.run/cloudflare/ai/workers-ai) — Bind Workers AI into your Worker with Cloudflare.Workers.AI — run inference and list models directly, or turn the binding into a typed Effect LanguageModel, no gateway required.
 - [Effect AI](https://alchemy.run/cloudflare/ai/effect-ai) — Wire Effect's LanguageModel and Chat services into a Cloudflare Worker — read API keys with effect/Config, provide the model layer to your handler, plug in persistence.
 - [Add an AI Gateway](https://alchemy.run/cloudflare/ai/ai-gateway) — Wire an AI Gateway into your Worker, turn it into a typed Effect LanguageModel, and run generations and streams through Workers AI with caching, rate limiting, and logs.
 - [Add AI Search (AutoRAG)](https://alchemy.run/cloudflare/ai/ai-search) — Stand up a Cloudflare AI Search (AutoRAG) pipeline over an R2 bucket with one Search call, bind it into your Worker as a typed Effect client, and answer questions over your own documents.
@@ -380,7 +382,7 @@ Per-resource API reference, generated from JSDoc on the source `.ts` files via `
 - [BucketEventSource](https://alchemy.run/providers/aws/lambda/bucketeventsource) — Connects an S3 bucket notification stream to the current Lambda function.
 - [CachePolicy](https://alchemy.run/providers/aws/cloudfront/cachepolicy) — A CloudFront cache policy.
 - [CapacityProvider](https://alchemy.run/providers/aws/ecs/capacityprovider) — An Amazon ECS capacity provider backed by an EC2 Auto Scaling Group.
-- [Certificate](https://alchemy.run/providers/aws/acm/certificate) — An ACM certificate for CloudFront and other AWS endpoints.
+- [Certificate](https://alchemy.run/providers/aws/acm/certificate) — An ACM certificate for regional or global AWS endpoints.
 - [Cluster](https://alchemy.run/providers/aws/ecs/cluster) — An Amazon ECS cluster for running tasks and services.
 - [Cluster](https://alchemy.run/providers/aws/eks/cluster) — An Amazon EKS cluster with support for EKS Auto Mode settings.
 - [CommitTransaction](https://alchemy.run/providers/aws/rdsdata/committransaction) — Runtime binding for `rds-data:CommitTransaction`.
@@ -559,8 +561,10 @@ Per-resource API reference, generated from JSDoc on the source `.ts` files via `
 - [VirtualMFADevice](https://alchemy.run/providers/aws/iam/virtualmfadevice) — An IAM virtual MFA device.
 - [Vpc](https://alchemy.run/providers/aws/ec2/vpc) — An Amazon VPC (Virtual Private Cloud) — an isolated virtual network that is the root of any custom AWS networking topology. Subnets, route tables, gateways, security groups, and instances are all created inside a VPC.
 - [VpcEndpoint](https://alchemy.run/providers/aws/ec2/vpcendpoint) — A VPC endpoint that connects your VPC privately to an AWS service (or a service behind a Gateway Load Balancer) without traversing the public internet, a NAT gateway, or an internet gateway.
+- [VpcFlowLog](https://alchemy.run/providers/aws/ec2/vpcflowlog) — Captures IP traffic metadata for a VPC, subnet, network interface, transit gateway, transit gateway attachment, or regional NAT gateway.
 - [VpcLink](https://alchemy.run/providers/aws/apigateway/vpclink) — VPC link for private integrations (`connectionType: \"VPC_LINK\"` on a method integration).
 - [VpcOrigin](https://alchemy.run/providers/aws/cloudfront/vpcorigin) — A CloudFront VPC origin.
+- [VpcPeeringConnection](https://alchemy.run/providers/aws/ec2/vpcpeeringconnection) — A VPC peering connection with explicit requester and accepter account, Region, and VPC identities. Alchemy creates the request from the requester Region, accepts it from the accepter Region when explicitly enabled, and manages each side's options through that side's client.
 - [Workload](https://alchemy.run/providers/aws/eks/workload) — Creates a Kubernetes deployment with an optional service on an EKS cluster.
 
 ### Axiom
@@ -585,6 +589,7 @@ Per-resource API reference, generated from JSDoc on the source `.ts` files via `
 - [AccountSetting](https://alchemy.run/providers/cloudflare/workers/accountsetting) — The account-wide Workers settings singleton (`/accounts/{account_id}/workers/account-settings`): the default usage model for new Workers and the Green Compute flag for scheduled Workers.
 - [Address](https://alchemy.run/providers/cloudflare/email/address) — A verified destination email address on the account.
 - [AddressMap](https://alchemy.run/providers/cloudflare/addressing/addressmap) — A Cloudflare Address Map — assigns account-owned or Cloudflare-assigned static IPs to zones (BYOIP / Enterprise static IPs).
+- [AI](https://alchemy.run/providers/cloudflare/workers/ai) — The native Cloudflare Workers AI binding — run inference on Workers AI models directly from a Worker, with no AI Gateway (or any other cloud resource) required. This is the plain `{ type: \"ai\" }` Worker binding: the runtime value is the same `env.AI` handle you would declare in `wrangler.json`.
 - [AllowPolicy](https://alchemy.run/providers/cloudflare/email/allowpolicy) — A Cloudflare Email Security (Area 1) allow policy — exempts messages matching a sender/recipient pattern from detections.
 - [App](https://alchemy.run/providers/cloudflare/calls/app) — A Cloudflare Realtime (formerly \"Calls\") SFU application.
 - [App](https://alchemy.run/providers/cloudflare/flagship/app) — A Cloudflare Flagship app — a container for feature flags.
@@ -736,6 +741,7 @@ Per-resource API reference, generated from JSDoc on the source `.ts` files via `
 - [Preset](https://alchemy.run/providers/cloudflare/realtimekit/preset) — A Cloudflare RealtimeKit preset — a named participant role (e.g. `host`, `guest`) bundling permissions, media quality, and UI design tokens for a RealtimeKit app.
 - [Profile](https://alchemy.run/providers/cloudflare/dlp/profile) — A Cloudflare Zero Trust **DLP custom profile** — a named collection of detection entries (regular expressions) that Gateway HTTP policies and CASB integrations reference to detect sensitive data in transit.
 - [Project](https://alchemy.run/providers/cloudflare/pages/project) — A Cloudflare Pages project (direct-upload).
+- [ProviderKey](https://alchemy.run/providers/cloudflare/ai/providerkey) — Declares a Cloudflare AI Gateway BYOK provider key.
 - [ProxyEndpoint](https://alchemy.run/providers/cloudflare/gateway/proxyendpoint) — A Cloudflare Zero Trust Gateway proxy endpoint — an agentless HTTP proxy for forwarding traffic to Gateway without installing the WARP client, typically wired up via a PAC file pointing at the endpoint's server-assigned `subdomain`.
 - [QueryDatabase](https://alchemy.run/providers/cloudflare/d1/querydatabase) — Bind a Database to a Worker and obtain the Effect-native D1 connection client (`prepare`, `exec`, `batch`, `raw`).
 - [QueryGateway](https://alchemy.run/providers/cloudflare/ai/querygateway) — Binding service that turns a Gateway resource into a typed QueryGatewayClient for Worker runtime code. Wraps the Cloudflare.AI. Gateway runtime binding so each operation returns an Effect tagged with GatewayError, exposes the raw Workers AI handle for `ai.run(...)`, and provides a `model(options)` factory that produces an `effect/unstable/ai` `LanguageModel` `Layer`.
