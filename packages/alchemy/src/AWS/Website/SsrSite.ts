@@ -244,6 +244,7 @@ export const SsrSite = (id: string, props: SsrSiteProps) =>
           : undefined
         : yield* Certificate("Certificate", {
             domainName: props.domain.name,
+            region: "us-east-1",
             subjectAlternativeNames: [
               ...(props.domain.aliases ?? []),
               ...(props.domain.redirects ?? []),

@@ -282,6 +282,7 @@ export const StaticSite = (id: string, props: StaticSiteProps) =>
             : undefined
           : yield* Certificate("Certificate", {
               domainName: domain.name,
+              region: "us-east-1",
               subjectAlternativeNames: [
                 ...(domain.aliases ?? []),
                 ...(domain.redirects ?? []),

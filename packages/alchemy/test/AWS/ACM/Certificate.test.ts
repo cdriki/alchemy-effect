@@ -12,8 +12,8 @@ import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import * as Schedule from "effect/Schedule";
 
-// ACM certificates for CloudFront are provider-pinned to us-east-1; every
-// out-of-band ACM call in this file must target the same region.
+// The recovery case explicitly exercises a CloudFront-compatible certificate;
+// its out-of-band calls use the same us-east-1 region.
 const withUsEast1 = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
   effect.pipe(Effect.provideService(AwsRegion, Effect.succeed("us-east-1")));
 
@@ -140,6 +140,7 @@ test.provider.skipIf(!!process.env.FAST)(
         stack.deploy(
           Certificate("RecoveryCertificate", {
             domainName,
+            region: "us-east-1",
             // List the primary domain explicitly: ACM's DescribeCertificate
             // reports it in SubjectAlternativeNames, and recovery-by-search
             // (`findManagedCertificate`) compares that list against the

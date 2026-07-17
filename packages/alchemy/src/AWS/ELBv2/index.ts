@@ -1,5 +1,10 @@
 export * from "./common.ts";
-export { Listener, ListenerProvider } from "./Listener.ts";
+export {
+  Listener,
+  ListenerProvider,
+  type ListenerProps,
+  type ListenerResponseHeaders,
+} from "./Listener.ts";
 export { ListenerRule, ListenerRuleProvider } from "./ListenerRule.ts";
 export { LoadBalancer, LoadBalancerProvider } from "./LoadBalancer.ts";
 export { TargetGroup, TargetGroupProvider } from "./TargetGroup.ts";

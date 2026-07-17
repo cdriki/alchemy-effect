@@ -72,6 +72,7 @@ export const Router = (id: string, props: RouterProps) =>
           : undefined
         : yield* Certificate("Certificate", {
             domainName: domain.name,
+            region: "us-east-1",
             subjectAlternativeNames: [
               ...(domain.aliases ?? []),
               ...(domain.redirects ?? []),
