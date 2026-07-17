@@ -1,10 +1,13 @@
 import {
   Certificate,
   CertificateProvider,
+  CertificateValidationRecordConflict,
+  type CertificateRoute53Client,
   type CertificateProps,
 } from "@/AWS/ACM/Certificate.ts";
 import { Unowned } from "@/AdoptPolicy.ts";
 import * as Provider from "@/Provider.ts";
+import * as route53 from "@distilled.cloud/aws/route-53";
 import { expect, it } from "alchemy-test";
 import * as Effect from "effect/Effect";
 import {
@@ -25,6 +28,121 @@ const lifecycleInput = {
   instanceId: "certificate-instance",
   bindings: [],
 };
+
+const validationRecord = {
+  Name: "_validation.jobs-api.dev.datapizza.tech.",
+  Type: "CNAME" as const,
+  Value: "_token.acm-validations.aws.",
+};
+
+const makeValidationRoute53Client = (
+  initial: route53.ResourceRecordSet[] = [],
+  options: {
+    raceRecord?: route53.ResourceRecordSet;
+    onList?: () => void;
+    onCreate?: () => void;
+  } = {},
+) => {
+  const records = structuredClone(initial);
+  const calls: Array<{ operation: string; input: unknown }> = [];
+  let raceRecord = options.raceRecord;
+  const client: CertificateRoute53Client = {
+    listResourceRecordSets: (input) =>
+      Effect.sync(() => {
+        calls.push({ operation: "ListResourceRecordSets", input });
+        options.onList?.();
+        return {
+          ResourceRecordSets: structuredClone(records),
+          IsTruncated: false,
+          MaxItems: records.length,
+        };
+      }),
+    changeResourceRecordSets: (input) =>
+      Effect.gen(function* () {
+        calls.push({ operation: "ChangeResourceRecordSets", input });
+        if (raceRecord !== undefined) {
+          records.push(structuredClone(raceRecord));
+          raceRecord = undefined;
+          options.onCreate?.();
+          return yield* Effect.fail(
+            new route53.InvalidChangeBatch({ message: "record exists" }),
+          );
+        }
+        const created = input.ChangeBatch.Changes[0]?.ResourceRecordSet;
+        if (created !== undefined) records.push(structuredClone(created));
+        options.onCreate?.();
+        return {
+          ChangeInfo: {
+            Id: "/change/C1",
+            Status: "PENDING",
+            SubmittedAt: new Date(0),
+          },
+        };
+      }),
+    getChange: (input) =>
+      Effect.sync(() => {
+        calls.push({ operation: "GetChange", input });
+        return {
+          ChangeInfo: {
+            Id: input.Id,
+            Status: "INSYNC",
+            SubmittedAt: new Date(0),
+          },
+        };
+      }),
+  };
+  return { calls, client, records };
+};
+
+const makePendingValidationCertificate = () => {
+  const arn = "arn:aws:acm:eu-south-1:123456789012:certificate/dns-validation";
+  const mock = makeCertificateClient([
+    {
+      detail: {
+        CertificateArn: arn,
+        DomainName: props.domainName,
+        SubjectAlternativeNames: props.subjectAlternativeNames,
+        Status: "PENDING_VALIDATION",
+        DomainValidationOptions: [
+          {
+            DomainName: props.domainName,
+            ValidationMethod: "DNS",
+            ValidationStatus: "PENDING_VALIDATION",
+            ResourceRecord: validationRecord,
+          },
+        ],
+      },
+      tags: {
+        "alchemy::stack": "tls-ingress-test",
+        "alchemy::stage": "test",
+        "alchemy::id": "ApiCertificate",
+        Name: "jobs-api-certificate",
+      },
+    },
+  ]);
+  const issue = () => {
+    mock.certificates.get(arn)!.detail.Status = "ISSUED";
+  };
+  return { arn, issue, mock };
+};
+
+const reconcileDnsValidation = (
+  certificate: ReturnType<typeof makePendingValidationCertificate>,
+  route53Client: CertificateRoute53Client,
+) =>
+  Effect.gen(function* () {
+    const provider = yield* Provider.findProvider(Certificate);
+    return yield* provider.reconcile({
+      ...lifecycleInput,
+      news: { ...props, hostedZoneId: "/hostedzone/Z123" },
+      olds: undefined,
+      output: undefined,
+      session: testSession,
+    });
+  }).pipe(
+    Effect.provide(CertificateProvider(certificate.mock.client, route53Client)),
+    provideAwsLifecycle("eu-south-1"),
+  );
 
 it.live("requests an ACM certificate in the current AWS region", () => {
   const mock = makeCertificateClient();
@@ -78,6 +196,198 @@ it.live("allows CloudFront certificates to opt into us-east-1", () => {
   }).pipe(
     Effect.provide(CertificateProvider(mock.client)),
     provideAwsLifecycle("eu-south-1"),
+  );
+});
+
+it.live("creates a missing DNS validation record without UPSERT", () => {
+  const certificate = makePendingValidationCertificate();
+  const validation = makeValidationRoute53Client([], {
+    onCreate: certificate.issue,
+  });
+  return reconcileDnsValidation(certificate, validation.client).pipe(
+    Effect.map((output) => {
+      expect(output.status).toBe("ISSUED");
+      expect(validation.records).toEqual([
+        {
+          Name: validationRecord.Name,
+          Type: "CNAME",
+          TTL: 60,
+          ResourceRecords: [{ Value: validationRecord.Value }],
+        },
+      ]);
+      expect(
+        validation.calls.find(
+          ({ operation }) => operation === "ChangeResourceRecordSets",
+        )?.input,
+      ).toMatchObject({
+        HostedZoneId: "Z123",
+        ChangeBatch: {
+          Changes: [{ Action: "CREATE" }],
+        },
+      });
+    }),
+  );
+});
+
+it.live("reuses an exact DNS validation CNAME without mutation", () => {
+  const certificate = makePendingValidationCertificate();
+  const validation = makeValidationRoute53Client(
+    [
+      {
+        Name: validationRecord.Name.toUpperCase(),
+        Type: "CNAME",
+        TTL: 300,
+        ResourceRecords: [{ Value: validationRecord.Value.slice(0, -1) }],
+      },
+    ],
+    { onList: certificate.issue },
+  );
+  return reconcileDnsValidation(certificate, validation.client).pipe(
+    Effect.map((output) => {
+      expect(output.status).toBe("ISSUED");
+      expect(
+        validation.calls.some(
+          ({ operation }) => operation === "ChangeResourceRecordSets",
+        ),
+      ).toBe(false);
+    }),
+  );
+});
+
+it.live("rejects a conflicting DNS validation record without mutation", () => {
+  const certificate = makePendingValidationCertificate();
+  const validation = makeValidationRoute53Client([
+    {
+      Name: validationRecord.Name,
+      Type: "CNAME",
+      TTL: 60,
+      ResourceRecords: [{ Value: "foreign.example.com." }],
+    },
+  ]);
+  return reconcileDnsValidation(certificate, validation.client).pipe(
+    Effect.flip,
+    Effect.map((error) => {
+      expect(error).toBeInstanceOf(CertificateValidationRecordConflict);
+      expect(error).toMatchObject({
+        hostedZoneId: "Z123",
+        name: validationRecord.Name,
+        expectedValue: validationRecord.Value,
+        observedValues: ["foreign.example.com."],
+      });
+      expect(
+        validation.calls.some(
+          ({ operation }) => operation === "ChangeResourceRecordSets",
+        ),
+      ).toBe(false);
+    }),
+  );
+});
+
+it.live("rejects a different record type at the validation name", () => {
+  const certificate = makePendingValidationCertificate();
+  const validation = makeValidationRoute53Client([
+    {
+      Name: validationRecord.Name,
+      Type: "TXT",
+      TTL: 60,
+      ResourceRecords: [{ Value: '"foreign"' }],
+    },
+  ]);
+  return reconcileDnsValidation(certificate, validation.client).pipe(
+    Effect.flip,
+    Effect.map((error) => {
+      expect(error).toBeInstanceOf(CertificateValidationRecordConflict);
+      expect(error).toMatchObject({
+        name: validationRecord.Name,
+        expectedValue: validationRecord.Value,
+        observedValues: ['"foreign"'],
+      });
+      expect(
+        validation.calls.some(
+          ({ operation }) => operation === "ChangeResourceRecordSets",
+        ),
+      ).toBe(false);
+    }),
+  );
+});
+
+it.live("accepts an exact DNS validation record won by a create race", () => {
+  const certificate = makePendingValidationCertificate();
+  const racedRecord: route53.ResourceRecordSet = {
+    Name: validationRecord.Name,
+    Type: "CNAME",
+    TTL: 60,
+    ResourceRecords: [{ Value: validationRecord.Value }],
+  };
+  const validation = makeValidationRoute53Client([], {
+    raceRecord: racedRecord,
+    onCreate: certificate.issue,
+  });
+  return reconcileDnsValidation(certificate, validation.client).pipe(
+    Effect.map((output) => {
+      expect(output.status).toBe("ISSUED");
+      expect(
+        validation.calls.filter(
+          ({ operation }) => operation === "ChangeResourceRecordSets",
+        ),
+      ).toHaveLength(1);
+      expect(
+        validation.calls.filter(
+          ({ operation }) => operation === "ListResourceRecordSets",
+        ),
+      ).toHaveLength(2);
+    }),
+  );
+});
+
+it.live("rejects a conflicting DNS validation create-race winner", () => {
+  const certificate = makePendingValidationCertificate();
+  const validation = makeValidationRoute53Client([], {
+    raceRecord: {
+      Name: validationRecord.Name,
+      Type: "CNAME",
+      TTL: 60,
+      ResourceRecords: [{ Value: "foreign.example.com." }],
+    },
+  });
+  return reconcileDnsValidation(certificate, validation.client).pipe(
+    Effect.flip,
+    Effect.map((error) => {
+      expect(error).toBeInstanceOf(CertificateValidationRecordConflict);
+      expect(validation.calls).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ operation: "ChangeResourceRecordSets" }),
+        ]),
+      );
+      expect(
+        validation.calls.filter(
+          ({ operation }) => operation === "ListResourceRecordSets",
+        ),
+      ).toHaveLength(2);
+    }),
+  );
+});
+
+it.live("deduplicates repeated ACM validation records", () => {
+  const certificate = makePendingValidationCertificate();
+  const detail = certificate.mock.certificates.get(certificate.arn)!.detail;
+  detail.DomainValidationOptions?.push({
+    DomainName: `*.${props.domainName}`,
+    ValidationMethod: "DNS",
+    ValidationStatus: "PENDING_VALIDATION",
+    ResourceRecord: { ...validationRecord },
+  });
+  const validation = makeValidationRoute53Client([], {
+    onCreate: certificate.issue,
+  });
+  return reconcileDnsValidation(certificate, validation.client).pipe(
+    Effect.map(() => {
+      expect(
+        validation.calls.filter(
+          ({ operation }) => operation === "ChangeResourceRecordSets",
+        ),
+      ).toHaveLength(1);
+    }),
   );
 });
 

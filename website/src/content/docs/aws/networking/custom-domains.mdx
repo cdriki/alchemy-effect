@@ -30,12 +30,16 @@ const router = yield* AWS.Website.Router("WebsiteRouter", {
 ```
 
 With `hostedZoneId` set, Alchemy requests a DNS-validated ACM certificate
-covering `name` plus every alias, upserts the validation records into your
-zone, waits for issuance, attaches the certificate to the CloudFront
+covering `name` plus every alias, creates the missing validation records in
+your zone, waits for issuance, attaches the certificate to the CloudFront
 distribution, and creates an `A` alias record for each hostname. The
 resource's `url` output becomes `https://app.example.com`. When a site is
 attached to a `Router`, put `domain` on the Router — passing it to the
 attached `StaticSite` as well is an error.
+
+Alchemy never overwrites an existing validation record. An exact CNAME target
+is reused; a different record at the same name fails deployment so you can
+resolve the DNS ownership collision explicitly.
 
 ## Bring your own certificate
 
@@ -102,13 +106,14 @@ const cert = yield* AWS.ACM.Certificate("WebsiteCertificate", {
 });
 ```
 
-The provider upserts the DNS validation records ACM asks for into the zone,
-waits for Route 53 to propagate them, and blocks until the certificate
-reaches `ISSUED` — so `cert.certificateArn` is ready to attach the moment
-the effect resolves. Certificates are requested in `us-east-1`, the region
-CloudFront requires for viewer certificates. ACM certificates are immutable:
-changing the domain name, SANs, or validation settings replaces the
-certificate with a new one.
+The provider creates each missing validation record with Route 53 `CREATE`,
+reuses an existing exact CNAME target, and rejects a conflicting occupant
+without changing it. It waits for Route 53 propagation and blocks until the
+certificate reaches `ISSUED`, so `cert.certificateArn` is ready to attach when
+the effect resolves. Certificates default to the stack's AWS region; set
+`region: "us-east-1"` for CloudFront viewer certificates. ACM certificates are
+immutable: changing the domain name, SANs, validation method, key algorithm,
+or effective region replaces the certificate.
 
 ## Alias a record to CloudFront
 

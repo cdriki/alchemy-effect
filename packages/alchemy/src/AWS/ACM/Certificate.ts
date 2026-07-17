@@ -4,6 +4,7 @@ import {
 } from "@distilled.cloud/aws/Region";
 import * as acm from "@distilled.cloud/aws/acm";
 import * as route53 from "@distilled.cloud/aws/route-53";
+import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import * as Schedule from "effect/Schedule";
 import * as Stream from "effect/Stream";
@@ -36,6 +37,30 @@ export interface CertificateClient {
   requestCertificate: Operation<typeof acm.requestCertificate>;
 }
 
+export interface CertificateRoute53Client {
+  changeResourceRecordSets: Operation<typeof route53.changeResourceRecordSets>;
+  getChange: Operation<typeof route53.getChange>;
+  listResourceRecordSets: Operation<typeof route53.listResourceRecordSets>;
+}
+
+/** Raised when an ACM DNS validation name is occupied by another record. */
+export class CertificateValidationRecordConflict extends Data.TaggedError(
+  "ACMCertificateValidationRecordConflict",
+)<{
+  /** Why the validation record could not be safely reused or created. */
+  message: string;
+  /** Hosted zone containing the conflicting validation record. */
+  hostedZoneId: string;
+  /** Normalized ACM validation record name. */
+  name: string;
+  /** ACM validation record type. */
+  type: acm.RecordType;
+  /** CNAME target required by ACM. */
+  expectedValue: string;
+  /** Values currently stored at the validation name. */
+  observedValues: string[];
+}> {}
+
 export interface CertificateProps {
   /**
    * Primary domain name for the certificate.
@@ -62,7 +87,11 @@ export interface CertificateProps {
    * Route 53 hosted zone used to auto-create DNS validation records.
    *
    * When provided together with `validationMethod: "DNS"`, the certificate
-   * provider will upsert the validation records and wait for issuance.
+   * provider creates missing validation records and waits for issuance. An
+   * existing record is reused only when it already targets the exact value
+   * requested by ACM; conflicting records are never overwritten. Validation
+   * records are retained on certificate deletion because ACM tokens can be
+   * shared by replacement and cross-region certificates.
    */
   hostedZoneId?: string;
   /**
@@ -139,8 +168,11 @@ export interface Certificate extends Resource<
  *
  * Certificates default to the resource's current AWS region. Set
  * `region: "us-east-1"` explicitly for CloudFront viewer certificates. When
- * `hostedZoneId` is provided for DNS validation, the provider creates or
- * updates the Route 53 validation records and waits for issuance.
+ * `hostedZoneId` is provided for DNS validation, the provider creates missing
+ * Route 53 validation records and waits for issuance. Existing exact CNAMEs
+ * are reused; conflicting records fail without being overwritten. Validation
+ * CNAMEs are retained when the certificate is deleted because other ACM
+ * certificates may share them.
  *
  * Before `2.0.0-beta.64`, certificates implicitly used `us-east-1`. Existing
  * state remains manageable because the provider recovers the region from the
@@ -178,7 +210,10 @@ export interface Certificate extends Resource<
  */
 export const Certificate = Resource<Certificate>("AWS.ACM.Certificate");
 
-export const CertificateProvider = (client: CertificateClient = acm) =>
+export const CertificateProvider = (
+  client: CertificateClient = acm,
+  route53Client: CertificateRoute53Client = route53,
+) =>
   Provider.effect(
     Certificate,
     Effect.gen(function* () {
@@ -339,37 +374,196 @@ export const CertificateProvider = (client: CertificateClient = acm) =>
         );
       });
 
-      const upsertValidationRecords = Effect.fn(function* (
+      const findValidationRecords = Effect.fn(function* (
         hostedZoneId: string,
-        certificate: acm.CertificateDetail,
+        record: acm.ResourceRecord,
       ) {
-        const changes = (certificate.DomainValidationOptions ?? [])
-          .flatMap((option) =>
-            option.ResourceRecord ? [option.ResourceRecord] : [],
-          )
-          .map((record) => ({
-            Action: "UPSERT" as const,
-            ResourceRecordSet: {
-              Name: record.Name,
-              Type: record.Type,
-              TTL: 60,
-              ResourceRecords: [{ Value: record.Value }],
-            },
-          }));
+        const requestedName = canonicalDnsName(record.Name);
+        const records: route53.ResourceRecordSet[] = [];
+        let request: route53.ListResourceRecordSetsRequest = {
+          HostedZoneId: normalizeHostedZoneId(hostedZoneId),
+          StartRecordName: normalizeDnsName(record.Name),
+          MaxItems: 100,
+        };
+        const seenCursors = new Set<string>();
 
-        if (changes.length === 0) {
+        for (let page = 0; page < 1_000; page += 1) {
+          const cursor = [
+            request.StartRecordName ?? "",
+            request.StartRecordType ?? "",
+            request.StartRecordIdentifier ?? "",
+          ].join("\u0000");
+          if (seenCursors.has(cursor)) {
+            return yield* Effect.fail(
+              new Error("Route53 validation lookup returned a repeated cursor"),
+            );
+          }
+          seenCursors.add(cursor);
+
+          const response = yield* route53Client.listResourceRecordSets(request);
+          records.push(
+            ...(response.ResourceRecordSets ?? []).filter(
+              (candidate) => canonicalDnsName(candidate.Name) === requestedName,
+            ),
+          );
+          if (!response.IsTruncated) return records;
+          if (
+            response.NextRecordName === undefined ||
+            response.NextRecordType === undefined
+          ) {
+            return yield* Effect.fail(
+              new Error("Route53 validation lookup omitted its next cursor"),
+            );
+          }
+          if (canonicalDnsName(response.NextRecordName) !== requestedName) {
+            return records;
+          }
+          request = {
+            HostedZoneId: normalizeHostedZoneId(hostedZoneId),
+            StartRecordName: response.NextRecordName,
+            StartRecordType: response.NextRecordType,
+            StartRecordIdentifier: response.NextRecordIdentifier,
+            MaxItems: 100,
+          };
+        }
+
+        return yield* Effect.fail(
+          new Error("Route53 validation lookup exceeded the page limit"),
+        );
+      });
+
+      const validationConflict = (
+        hostedZoneId: string,
+        record: acm.ResourceRecord,
+        observed: readonly route53.ResourceRecordSet[],
+        message: string,
+      ) =>
+        new CertificateValidationRecordConflict({
+          message,
+          hostedZoneId: normalizeHostedZoneId(hostedZoneId),
+          name: normalizeDnsName(record.Name),
+          type: record.Type,
+          expectedValue: record.Value,
+          observedValues: observed.flatMap((candidate) =>
+            (candidate.ResourceRecords ?? []).map(({ Value }) => Value),
+          ),
+        });
+
+      const acceptValidationRecord = Effect.fn(function* (
+        hostedZoneId: string,
+        record: acm.ResourceRecord,
+        observed: readonly route53.ResourceRecordSet[],
+      ) {
+        if (observed.length !== 1) {
+          return yield* validationConflict(
+            hostedZoneId,
+            record,
+            observed,
+            observed.length === 0
+              ? "ACM validation record was not found after creation"
+              : "ACM validation name has multiple or ambiguous record sets",
+          );
+        }
+        if (!validationRecordMatches(observed[0]!, record)) {
+          return yield* validationConflict(
+            hostedZoneId,
+            record,
+            observed,
+            "ACM validation name is occupied by a foreign record",
+          );
+        }
+      });
+
+      const ensureValidationRecord = Effect.fn(function* (
+        hostedZoneId: string,
+        record: acm.ResourceRecord,
+      ) {
+        const observed = yield* findValidationRecords(hostedZoneId, record);
+        if (observed.length > 0) {
+          return yield* acceptValidationRecord(hostedZoneId, record, observed);
+        }
+
+        const response = yield* route53Client
+          .changeResourceRecordSets({
+            HostedZoneId: normalizeHostedZoneId(hostedZoneId),
+            ChangeBatch: {
+              Comment: "Alchemy ACM DNS validation",
+              Changes: [
+                {
+                  Action: "CREATE",
+                  ResourceRecordSet: {
+                    Name: record.Name,
+                    Type: record.Type as route53.RRType,
+                    TTL: 60,
+                    ResourceRecords: [{ Value: record.Value }],
+                  },
+                },
+              ],
+            },
+          })
+          .pipe(
+            Effect.catchTag("InvalidChangeBatch", (error) =>
+              findValidationRecords(hostedZoneId, record).pipe(
+                Effect.flatMap((raced) => {
+                  if (raced.length === 0) return Effect.fail(error);
+                  return acceptValidationRecord(hostedZoneId, record, raced);
+                }),
+              ),
+            ),
+          );
+
+        if (response === undefined) {
           return;
         }
 
-        const response = yield* route53.changeResourceRecordSets({
-          HostedZoneId: normalizeHostedZoneId(hostedZoneId),
-          ChangeBatch: {
-            Comment: "Alchemy ACM DNS validation",
-            Changes: changes,
-          },
-        });
+        yield* waitForRoute53Change(response.ChangeInfo.Id, route53Client);
+        yield* acceptValidationRecord(
+          hostedZoneId,
+          record,
+          yield* findValidationRecords(hostedZoneId, record),
+        );
+      });
 
-        yield* waitForRoute53Change(response.ChangeInfo.Id);
+      const ensureValidationRecords = Effect.fn(function* (
+        hostedZoneId: string,
+        certificate: acm.CertificateDetail,
+      ) {
+        const records = new Map<string, acm.ResourceRecord>();
+        for (const validation of certificate.DomainValidationOptions ?? []) {
+          const record = validation.ResourceRecord;
+          if (record !== undefined) {
+            if (record.Type !== "CNAME") {
+              return yield* validationConflict(
+                hostedZoneId,
+                record,
+                [],
+                `Unsupported ACM validation record type '${record.Type}'`,
+              );
+            }
+            const key = `${canonicalDnsName(record.Name)}\u0000${record.Type}`;
+            const duplicate = records.get(key);
+            if (
+              duplicate !== undefined &&
+              canonicalDnsName(duplicate.Value) !==
+                canonicalDnsName(record.Value)
+            ) {
+              return yield* validationConflict(
+                hostedZoneId,
+                record,
+                [],
+                "ACM returned conflicting values for one validation name",
+              );
+            }
+            records.set(key, record);
+          }
+        }
+        yield* Effect.forEach(
+          [...records.entries()]
+            .sort(([left], [right]) => left.localeCompare(right))
+            .map(([, record]) => record),
+          (record) => ensureValidationRecord(hostedZoneId, record),
+          { concurrency: 1, discard: true },
+        );
       });
 
       return {
@@ -563,21 +757,26 @@ export const CertificateProvider = (client: CertificateClient = acm) =>
           const certificateArn = certificate.CertificateArn;
           yield* session.note(certificateArn);
 
-          // Sync DNS validation. If the user wired a hostedZoneId, ensure
-          // validation records are upserted and the cert reaches `ISSUED`.
-          // For an already-issued cert this is mostly a fast-path: we only
-          // wait for validation records when the cert isn't already issued.
+          // Existing exact validation CNAMEs are reused without ownership;
+          // missing records use CREATE and every collision fails closed.
+          // Issued certificates are still checked because ACM needs the CNAME
+          // for managed renewal.
           const shouldAutoValidate =
             (news.validationMethod ?? defaultValidationMethod) === "DNS" &&
             news.hostedZoneId !== undefined;
 
-          if (shouldAutoValidate && certificate.Status !== "ISSUED") {
-            const withRecords = yield* waitForValidationRecords(
-              certificateArn,
-              region,
-            );
-            yield* upsertValidationRecords(news.hostedZoneId!, withRecords);
-            certificate = yield* waitForIssued(certificateArn, region);
+          if (shouldAutoValidate) {
+            const validations = certificate.DomainValidationOptions ?? [];
+            const withRecords =
+              validations.length > 0 &&
+              validations.every((option) => option.ResourceRecord !== undefined)
+                ? certificate
+                : yield* waitForValidationRecords(certificateArn, region);
+            yield* ensureValidationRecords(news.hostedZoneId!, withRecords);
+            certificate =
+              certificate.Status === "ISSUED"
+                ? withRecords
+                : yield* waitForIssued(certificateArn, region);
           }
 
           // Sync tags — diff observed cloud tags against desired so
@@ -636,8 +835,11 @@ export const CertificateProvider = (client: CertificateClient = acm) =>
   );
 
 /** @internal */
-export const waitForRoute53Change = Effect.fn(function* (changeId: string) {
-  return yield* route53
+export const waitForRoute53Change = Effect.fn(function* (
+  changeId: string,
+  client: CertificateRoute53Client = route53,
+) {
+  return yield* client
     .getChange({
       Id: changeId.replace(/^\/change\//, ""),
     })
@@ -702,6 +904,39 @@ const resolveCertificateRegion = Effect.fn(function* (
 
 const normalizeHostedZoneId = (hostedZoneId: string) =>
   hostedZoneId.replace(/^\/hostedzone\//, "");
+
+const canonicalDnsName = (name: string) =>
+  name
+    .trim()
+    .replace(/\\([0-7]{3})/g, (_, octal: string) =>
+      String.fromCharCode(Number.parseInt(octal, 8)),
+    )
+    .replace(/\.+$/, "")
+    .toLowerCase();
+
+const normalizeDnsName = (name: string) => `${canonicalDnsName(name)}.`;
+
+const validationRecordMatches = (
+  observed: route53.ResourceRecordSet,
+  expected: acm.ResourceRecord,
+) =>
+  canonicalDnsName(observed.Name) === canonicalDnsName(expected.Name) &&
+  observed.Type === "CNAME" &&
+  expected.Type === "CNAME" &&
+  observed.SetIdentifier === undefined &&
+  observed.Weight === undefined &&
+  observed.Region === undefined &&
+  observed.GeoLocation === undefined &&
+  observed.Failover === undefined &&
+  observed.MultiValueAnswer !== true &&
+  observed.AliasTarget === undefined &&
+  observed.HealthCheckId === undefined &&
+  observed.TrafficPolicyInstanceId === undefined &&
+  observed.CidrRoutingConfig === undefined &&
+  observed.GeoProximityLocation === undefined &&
+  observed.ResourceRecords?.length === 1 &&
+  canonicalDnsName(observed.ResourceRecords[0]!.Value) ===
+    canonicalDnsName(expected.Value);
 
 const normalizeSanList = (names: string[] | undefined) =>
   [...(names ?? [])].sort((a, b) => a.localeCompare(b));
