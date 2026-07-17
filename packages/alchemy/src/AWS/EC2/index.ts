@@ -17,3 +17,4 @@ export * from "./SecurityGroupRule.ts";
 export * from "./Subnet.ts";
 export * from "./Vpc.ts";
 export * from "./VpcEndpoint.ts";
+export * from "./VpcFlowLog.ts";
