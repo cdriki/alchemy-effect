@@ -1,0 +1,394 @@
+import type { ScopedPlanStatusSession } from "@/Cli/Cli.ts";
+import {
+  SecurityGroupRule,
+  SecurityGroupRuleAdoptionUnsupported,
+  SecurityGroupRuleForeign,
+  SecurityGroupRuleIdentityDrift,
+  type SecurityGroupRuleProps,
+  SecurityGroupRuleVisibilityPending,
+} from "@/AWS/EC2/SecurityGroupRule.ts";
+import {
+  type SecurityGroupRuleClient,
+  SecurityGroupRuleProviderWithClient,
+} from "@/AWS/EC2/SecurityGroupRuleTestSupport.ts";
+import * as Provider from "@/Provider.ts";
+import { Stack, type StackSpec } from "@/Stack.ts";
+import { Stage } from "@/Stage.ts";
+import * as EC2 from "@distilled.cloud/aws/ec2";
+import { describe, expect, it } from "alchemy-test";
+import * as Effect from "effect/Effect";
+
+const props: SecurityGroupRuleProps = {
+  groupId: "sg-test",
+  type: "ingress",
+  ipProtocol: "tcp",
+  fromPort: 5432,
+  toPort: 5432,
+  cidrIpv4: "10.0.0.0/16",
+  description: "database",
+};
+
+const stack = {
+  name: "test-stack",
+  stage: "test",
+  resources: {},
+  bindings: {},
+  actions: {},
+} satisfies Omit<StackSpec, "output">;
+
+const session: ScopedPlanStatusSession = {
+  emit: () => Effect.void,
+  done: () => Effect.void,
+  note: () => Effect.void,
+};
+
+const ownershipTags = [
+  { Key: "alchemy::stack", Value: "test-stack" },
+  { Key: "alchemy::stage", Value: "test" },
+  { Key: "alchemy::id", Value: "Rule" },
+];
+
+const ruleFor = (
+  overrides: Partial<EC2.SecurityGroupRule> = {},
+): EC2.SecurityGroupRule => ({
+  SecurityGroupRuleId: "sgr-test",
+  GroupId: props.groupId,
+  GroupOwnerId: "111111111111",
+  IsEgress: false,
+  IpProtocol: props.ipProtocol,
+  FromPort: props.fromPort,
+  ToPort: props.toPort,
+  CidrIpv4: props.cidrIpv4,
+  Description: props.description,
+  Tags: ownershipTags,
+  ...overrides,
+});
+
+const outputFor = (
+  rule: EC2.SecurityGroupRule = ruleFor(),
+): SecurityGroupRule["Attributes"] => ({
+  securityGroupRuleId: "sgr-test",
+  groupId: "sg-test",
+  groupOwnerId: rule.GroupOwnerId ?? "111111111111",
+  isEgress: rule.IsEgress ?? false,
+  ipProtocol: rule.IpProtocol ?? "tcp",
+  fromPort: rule.FromPort,
+  toPort: rule.ToPort,
+  cidrIpv4: rule.CidrIpv4,
+  cidrIpv6: rule.CidrIpv6,
+  referencedGroupId: rule.ReferencedGroupInfo?.GroupId,
+  prefixListId: rule.PrefixListId,
+  description: rule.Description,
+  tags: Object.fromEntries(ownershipTags.map((tag) => [tag.Key, tag.Value])),
+});
+
+const makeClient = (
+  initial: ReadonlyArray<EC2.SecurityGroupRule> = [],
+  options: {
+    authorizeDuplicate?: boolean;
+    raceTags?: EC2.Tag[];
+    hiddenIdReads?: number;
+    revokeNotFound?: boolean;
+  } = {},
+) => {
+  const rules = [...initial];
+  const calls: string[] = [];
+  const visibility: string[] = [];
+  let hiddenIdReads = options.hiddenIdReads ?? 0;
+
+  const authorize = () => {
+    const created = ruleFor({ Tags: options.raceTags ?? ownershipTags });
+    rules.push(created);
+    calls.push("authorize");
+    return options.authorizeDuplicate
+      ? Effect.fail(new EC2.InvalidPermissionDuplicate({}))
+      : Effect.succeed({ SecurityGroupRules: [created] });
+  };
+
+  const revoke = () => {
+    calls.push("revoke");
+    rules.splice(0, rules.length);
+    return options.revokeNotFound
+      ? Effect.fail(new EC2.InvalidPermissionNotFound({}))
+      : Effect.succeed({ Return: true });
+  };
+
+  const client = {
+    describeSecurityGroupRules: (
+      input: EC2.DescribeSecurityGroupRulesRequest,
+    ) =>
+      Effect.sync(() => {
+        calls.push("describe");
+        if (input.SecurityGroupRuleIds && hiddenIdReads > 0) {
+          hiddenIdReads -= 1;
+          visibility.push("hidden");
+          return { SecurityGroupRules: [] };
+        }
+        if (input.SecurityGroupRuleIds) visibility.push("visible");
+        return {
+          SecurityGroupRules: input.SecurityGroupRuleIds
+            ? rules.filter((rule) =>
+                input.SecurityGroupRuleIds?.includes(
+                  rule.SecurityGroupRuleId ?? "",
+                ),
+              )
+            : [...rules],
+        };
+      }),
+    listSecurityGroupRules: () =>
+      Effect.succeed([{ SecurityGroupRules: [...rules] }]),
+    authorizeSecurityGroupIngress: authorize,
+    authorizeSecurityGroupEgress: authorize,
+    modifySecurityGroupRules: () => {
+      calls.push("modify");
+      return Effect.succeed({ Return: true });
+    },
+    createTags: () => {
+      calls.push("createTags");
+      return Effect.succeed({});
+    },
+    deleteTags: () => {
+      calls.push("deleteTags");
+      return Effect.succeed({});
+    },
+    revokeSecurityGroupIngress: revoke,
+    revokeSecurityGroupEgress: revoke,
+  } satisfies SecurityGroupRuleClient;
+
+  return { client, calls, rules, visibility };
+};
+
+const useProvider = <A, E>(
+  client: SecurityGroupRuleClient,
+  use: (
+    provider: Provider.ProviderService<SecurityGroupRule>,
+  ) => Effect.Effect<A, E>,
+) =>
+  Effect.gen(function* () {
+    const provider = yield* Provider.findProvider(SecurityGroupRule);
+    return yield* use(provider);
+  }).pipe(
+    Effect.provide(SecurityGroupRuleProviderWithClient(client)),
+    Effect.provideService(Stack, stack),
+    Effect.provideService(Stage, "test"),
+  );
+
+const reconcile = (
+  provider: Provider.ProviderService<SecurityGroupRule>,
+  output?: SecurityGroupRule["Attributes"],
+) =>
+  provider.reconcile({
+    id: "Rule",
+    fqn: "Rule",
+    instanceId: "instance",
+    news: props,
+    olds: output ? props : undefined,
+    output,
+    session,
+    bindings: [],
+  });
+
+describe("AWS.EC2.SecurityGroupRule offline ownership", () => {
+  it.effect("recovers an exact owned rule without authorizing", () => {
+    const fake = makeClient([ruleFor()]);
+    return useProvider(fake.client, (provider) =>
+      Effect.gen(function* () {
+        const result = yield* reconcile(provider);
+        expect(result.securityGroupRuleId).toBe("sgr-test");
+        expect(fake.calls).not.toContain("authorize");
+      }),
+    );
+  });
+
+  it.effect("recovers an owned duplicate create race", () => {
+    const fake = makeClient([], {
+      authorizeDuplicate: true,
+    });
+    return useProvider(fake.client, (provider) =>
+      Effect.gen(function* () {
+        const result = yield* reconcile(provider);
+        expect(result.securityGroupRuleId).toBe("sgr-test");
+        expect(fake.calls.filter((call) => call === "authorize")).toHaveLength(
+          1,
+        );
+      }),
+    );
+  });
+
+  it.effect("rejects a foreign duplicate-race winner", () => {
+    const fake = makeClient([], {
+      authorizeDuplicate: true,
+      raceTags: [],
+    });
+    return useProvider(fake.client, (provider) =>
+      Effect.gen(function* () {
+        const error = yield* reconcile(provider).pipe(Effect.flip);
+        expect(error).toBeInstanceOf(SecurityGroupRuleAdoptionUnsupported);
+        expect(fake.calls).not.toContain("modify");
+        expect(fake.calls).not.toContain("createTags");
+      }),
+    );
+  });
+
+  it.effect("fails closed on an exact foreign collision", () => {
+    const fake = makeClient([ruleFor({ Tags: [] })]);
+    return useProvider(fake.client, (provider) =>
+      Effect.gen(function* () {
+        expect(provider.read).toBeDefined();
+        if (!provider.read) return;
+        const readError = yield* provider
+          .read({
+            id: "Rule",
+            fqn: "Rule",
+            instanceId: "instance",
+            olds: props,
+            output: undefined,
+          })
+          .pipe(Effect.flip);
+        expect(readError).toBeInstanceOf(SecurityGroupRuleAdoptionUnsupported);
+        if (!(readError instanceof SecurityGroupRuleAdoptionUnsupported)) {
+          return;
+        }
+        expect(readError.message).toContain("cannot be adopted");
+        const error = yield* reconcile(provider).pipe(Effect.flip);
+        expect(error).toBeInstanceOf(SecurityGroupRuleAdoptionUnsupported);
+        expect(fake.calls).not.toContain("modify");
+        expect(fake.calls).not.toContain("createTags");
+      }),
+    );
+  });
+
+  it.effect("refuses cached identity drift", () => {
+    const drifted = ruleFor({ FromPort: 3306, ToPort: 3306 });
+    const fake = makeClient([drifted]);
+    return useProvider(fake.client, (provider) =>
+      Effect.gen(function* () {
+        const error = yield* reconcile(provider, outputFor()).pipe(Effect.flip);
+        expect(error).toBeInstanceOf(SecurityGroupRuleIdentityDrift);
+        expect(fake.calls).not.toContain("modify");
+      }),
+    );
+  });
+
+  it.effect("reports cached identity drift during read", () => {
+    const drifted = ruleFor({ FromPort: 3306, ToPort: 3306 });
+    const fake = makeClient([drifted]);
+    return useProvider(fake.client, (provider) =>
+      Effect.gen(function* () {
+        expect(provider.read).toBeDefined();
+        if (!provider.read) return;
+        const error = yield* provider
+          .read({
+            id: "Rule",
+            fqn: "Rule",
+            instanceId: "instance",
+            olds: props,
+            output: outputFor(),
+          })
+          .pipe(Effect.flip);
+        expect(error).toBeInstanceOf(SecurityGroupRuleIdentityDrift);
+      }),
+    );
+  });
+
+  it.effect("guards delete with live ownership and identity", () => {
+    const fake = makeClient([ruleFor({ Tags: [] })]);
+    return useProvider(fake.client, (provider) =>
+      Effect.gen(function* () {
+        const error = yield* provider
+          .delete({
+            id: "Rule",
+            fqn: "Rule",
+            instanceId: "instance",
+            olds: props,
+            output: outputFor(),
+            session,
+            bindings: [],
+          })
+          .pipe(Effect.flip);
+        expect(error).toBeInstanceOf(SecurityGroupRuleForeign);
+        expect(fake.calls).not.toContain("revoke");
+      }),
+    );
+  });
+
+  it.effect("guards delete against live identity drift", () => {
+    const fake = makeClient([ruleFor({ FromPort: 3306, ToPort: 3306 })]);
+    return useProvider(fake.client, (provider) =>
+      Effect.gen(function* () {
+        const error = yield* provider
+          .delete({
+            id: "Rule",
+            fqn: "Rule",
+            instanceId: "instance",
+            olds: props,
+            output: outputFor(),
+            session,
+            bindings: [],
+          })
+          .pipe(Effect.flip);
+        expect(error).toBeInstanceOf(SecurityGroupRuleIdentityDrift);
+        expect(fake.calls).not.toContain("revoke");
+      }),
+    );
+  });
+
+  it.effect("treats missing delete as idempotent", () => {
+    const absent = makeClient();
+    const raced = makeClient([ruleFor()], { revokeNotFound: true });
+    return Effect.gen(function* () {
+      yield* useProvider(absent.client, (provider) =>
+        provider.delete({
+          id: "Rule",
+          fqn: "Rule",
+          instanceId: "instance",
+          olds: props,
+          output: outputFor(),
+          session,
+          bindings: [],
+        }),
+      );
+      yield* useProvider(raced.client, (provider) =>
+        provider.delete({
+          id: "Rule",
+          fqn: "Rule",
+          instanceId: "instance",
+          olds: props,
+          output: outputFor(),
+          session,
+          bindings: [],
+        }),
+      );
+      expect(raced.calls.filter((call) => call === "revoke")).toHaveLength(1);
+    });
+  });
+
+  it.effect("waits for eventual post-create visibility", () => {
+    const fake = makeClient([], { hiddenIdReads: 2 });
+    return useProvider(fake.client, (provider) =>
+      Effect.gen(function* () {
+        const result = yield* reconcile(provider);
+        expect(result.securityGroupRuleId).toBe("sgr-test");
+        expect(fake.visibility.slice(0, 3)).toEqual([
+          "hidden",
+          "hidden",
+          "visible",
+        ]);
+      }),
+    );
+  });
+
+  it.effect("bounds exhausted post-create visibility", () => {
+    const fake = makeClient([], { hiddenIdReads: 20 });
+    return useProvider(fake.client, (provider) =>
+      Effect.gen(function* () {
+        const error = yield* reconcile(provider).pipe(Effect.flip);
+        expect(error).toBeInstanceOf(SecurityGroupRuleVisibilityPending);
+        expect(fake.calls.filter((call) => call === "authorize")).toHaveLength(
+          1,
+        );
+        expect(fake.visibility.every((state) => state === "hidden")).toBe(true);
+      }),
+    );
+  });
+});

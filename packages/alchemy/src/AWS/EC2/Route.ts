@@ -1,14 +1,20 @@
+import { Credentials } from "@distilled.cloud/aws/Credentials";
 import type * as EC2 from "@distilled.cloud/aws/ec2";
 import * as ec2 from "@distilled.cloud/aws/ec2";
+import { Region } from "@distilled.cloud/aws/Region";
+import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import * as Schedule from "effect/Schedule";
 import * as Stream from "effect/Stream";
+import type * as HttpClient from "effect/unstable/http/HttpClient";
 
+import { Unowned } from "../../AdoptPolicy.ts";
 import { isResolved, somePropsAreDifferent } from "../../Diff.ts";
 import * as Provider from "../../Provider.ts";
 import { Resource } from "../../Resource.ts";
 import type { Providers } from "../Providers.ts";
 import type { RouteTableId } from "./RouteTable.ts";
+import type { VpcPeeringConnectionId } from "./VpcPeeringConnection.ts";
 
 export interface RouteProps {
   /**
@@ -63,7 +69,7 @@ export interface RouteProps {
   /**
    * The ID of a VPC peering connection.
    */
-  vpcPeeringConnectionId?: string;
+  vpcPeeringConnectionId?: VpcPeeringConnectionId;
 
   /**
    * The ID of a transit gateway.
@@ -145,7 +151,7 @@ export interface Route extends Resource<
     /**
      * The ID of the VPC peering connection the route targets.
      */
-    vpcPeeringConnectionId?: string;
+    vpcPeeringConnectionId?: VpcPeeringConnectionId;
     /**
      * The ID of the transit gateway the route targets.
      */
@@ -187,6 +193,12 @@ export interface Route extends Resource<
  *
  * Changing the `routeTableId` or the destination replaces the route, whereas
  * changing only the target is applied in place via `ReplaceRoute`.
+ * A pre-existing route at the same route-table/destination identity is
+ * reported as unowned and requires explicit adoption. Deletion also verifies
+ * the target still matches the managed route, so a foreign replacement is
+ * never removed from stale state. Routes are not taggable, so recovery after a
+ * first-create state-persistence failure also requires explicit adoption of the
+ * exact route instead of guessing ownership.
  *
  * @resource
  * @section IPv4 Routing
@@ -300,11 +312,81 @@ export interface Route extends Resource<
  */
 export const Route = Resource<Route>("AWS.EC2.Route");
 
-export const RouteProvider = () =>
+export class RouteIdentityCollision extends Data.TaggedError(
+  "RouteIdentityCollision",
+)<{ routeTableId: string; destination: string }> {}
+
+export class RouteIdentityDrift extends Data.TaggedError("RouteIdentityDrift")<{
+  routeTableId: string;
+  destination: string;
+}> {}
+
+export class RouteInvalidResponse extends Data.TaggedError(
+  "RouteInvalidResponse",
+)<{ routeTableId: string; destination: string }> {}
+
+export interface RouteClient<R = never> {
+  describeRouteTables(
+    input: EC2.DescribeRouteTablesRequest,
+  ): Effect.Effect<
+    EC2.DescribeRouteTablesResult,
+    EC2.DescribeRouteTablesError,
+    R
+  >;
+  listRouteTables(): Effect.Effect<
+    ReadonlyArray<EC2.DescribeRouteTablesResult>,
+    EC2.DescribeRouteTablesError,
+    R
+  >;
+  createRoute(
+    input: EC2.CreateRouteRequest,
+  ): Effect.Effect<EC2.CreateRouteResult, EC2.CreateRouteError, R>;
+  replaceRoute(
+    input: EC2.ReplaceRouteRequest,
+  ): Effect.Effect<EC2.ReplaceRouteResponse, EC2.ReplaceRouteError, R>;
+  deleteRoute(
+    input: EC2.DeleteRouteRequest,
+  ): Effect.Effect<EC2.DeleteRouteResponse, EC2.DeleteRouteError, R>;
+}
+
+const defaultRouteClient: RouteClient<
+  Credentials | Region | HttpClient.HttpClient
+> = {
+  describeRouteTables: ec2.describeRouteTables,
+  listRouteTables: () =>
+    ec2.describeRouteTables.pages({}).pipe(
+      Stream.runCollect,
+      Effect.map((pages) => Array.from(pages)),
+    ),
+  createRoute: ec2.createRoute,
+  replaceRoute: ec2.replaceRoute,
+  deleteRoute: ec2.deleteRoute,
+};
+
+export const RouteProvider = () => makeRouteProvider(defaultRouteClient);
+
+export const RouteProviderWithClient = (client: RouteClient) =>
+  makeRouteProvider(client);
+
+const makeRouteProvider = <R>(client: RouteClient<R>) =>
   Provider.effect(
     Route,
     Effect.gen(function* () {
       return {
+        read: Effect.fn(function* ({ olds, output }) {
+          const route = yield* describeRoute(client, olds.routeTableId, olds);
+          if (!route) return undefined;
+          const attrs = routeToAttributes(olds.routeTableId, route);
+          if (
+            output === undefined ||
+            !routeTargetMatches(route, olds) ||
+            !routeTargetMatchesAttributes(route, output)
+          ) {
+            return Unowned(attrs);
+          }
+          return attrs;
+        }),
+
         diff: Effect.fn(function* ({ news, olds }) {
           if (!isResolved(news)) return;
           // Route table change requires replacement
@@ -326,7 +408,7 @@ export const RouteProvider = () =>
           // Target change can be done via ReplaceRoute (update)
         }),
 
-        reconcile: Effect.fn(function* ({ news, session }) {
+        reconcile: Effect.fn(function* ({ news, olds, output, session }) {
           const dest =
             news.destinationCidrBlock ||
             news.destinationIpv6CidrBlock ||
@@ -348,60 +430,96 @@ export const RouteProvider = () =>
             CarrierGatewayId: news.carrierGatewayId,
             EgressOnlyInternetGatewayId: news.egressOnlyInternetGatewayId,
             CoreNetworkArn: news.coreNetworkArn,
+            VpcEndpointId: news.vpcEndpointId,
             DryRun: false,
-          } as const;
+          };
+
+          if (output && Unowned.is(output)) {
+            return yield* new RouteIdentityCollision({
+              routeTableId: news.routeTableId,
+              destination: dest,
+            });
+          }
 
           // Observe — Routes are identified by (routeTableId, destination).
           // Look the route up in the route table to decide between create
           // (missing) and replaceRoute (target drift).
-          const observed = yield* describeRoute(news.routeTableId, news);
+          const observed = yield* describeRoute(
+            client,
+            news.routeTableId,
+            news,
+          );
 
           // Ensure / Sync — CreateRoute when missing, ReplaceRoute swaps the
           // target on an existing route in-place.
           if (observed === undefined) {
-            yield* ec2
+            yield* client
               .createRoute({
                 ...targetParams,
-                VpcEndpointId: news.vpcEndpointId,
               })
               .pipe(
                 Effect.retry({
                   while: (e) => e._tag === "InvalidRouteTableID.NotFound",
-                  schedule: Schedule.exponential(100),
+                  schedule: Schedule.max([
+                    Schedule.exponential(100),
+                    Schedule.recurs(8),
+                  ]),
                 }),
+                Effect.catchTag("RouteAlreadyExists", () =>
+                  describeRoute(client, news.routeTableId, news).pipe(
+                    Effect.flatMap(
+                      () =>
+                        new RouteIdentityCollision({
+                          routeTableId: news.routeTableId,
+                          destination: dest,
+                        }),
+                    ),
+                  ),
+                ),
               );
             yield* session.note(`Route created: ${dest}`);
-          } else {
-            yield* ec2.replaceRoute(targetParams).pipe(
+          } else if (output === undefined) {
+            return yield* new RouteIdentityCollision({
+              routeTableId: news.routeTableId,
+              destination: dest,
+            });
+          } else if (
+            !routeTargetMatchesAttributes(observed, output) ||
+            (olds !== undefined && !routeTargetMatches(observed, olds))
+          ) {
+            return yield* new RouteIdentityDrift({
+              routeTableId: news.routeTableId,
+              destination: dest,
+            });
+          } else if (!routeTargetMatches(observed, news)) {
+            yield* client.replaceRoute(targetParams).pipe(
               Effect.tapError(Effect.log),
               Effect.retry({
                 while: (e) => e._tag === "InvalidRouteTableID.NotFound",
-                schedule: Schedule.exponential(100),
+                schedule: Schedule.max([
+                  Schedule.exponential(100),
+                  Schedule.recurs(8),
+                ]),
               }),
             );
             yield* session.note(`Route target updated: ${dest}`);
           }
 
           // Re-read final state.
-          const route = yield* describeRoute(news.routeTableId, news);
-          return {
-            routeTableId: news.routeTableId,
-            destinationCidrBlock: news.destinationCidrBlock,
-            destinationIpv6CidrBlock: news.destinationIpv6CidrBlock,
-            destinationPrefixListId: news.destinationPrefixListId,
-            origin: route?.Origin ?? "CreateRoute",
-            state: route?.State ?? "active",
-            gatewayId: route?.GatewayId,
-            natGatewayId: route?.NatGatewayId,
-            instanceId: route?.InstanceId,
-            networkInterfaceId: route?.NetworkInterfaceId,
-            vpcPeeringConnectionId: route?.VpcPeeringConnectionId,
-            transitGatewayId: route?.TransitGatewayId,
-            localGatewayId: route?.LocalGatewayId,
-            carrierGatewayId: route?.CarrierGatewayId,
-            egressOnlyInternetGatewayId: route?.EgressOnlyInternetGatewayId,
-            coreNetworkArn: route?.CoreNetworkArn,
-          };
+          const route = yield* describeRoute(client, news.routeTableId, news);
+          if (!route) {
+            return yield* new RouteInvalidResponse({
+              routeTableId: news.routeTableId,
+              destination: dest,
+            });
+          }
+          if (!routeTargetMatches(route, news)) {
+            return yield* new RouteIdentityDrift({
+              routeTableId: news.routeTableId,
+              destination: dest,
+            });
+          }
+          return routeToAttributes(news.routeTableId, route);
         }),
 
         // Routes are entries embedded inside RouteTables. Enumerate by
@@ -411,17 +529,18 @@ export const RouteProvider = () =>
         // automatically and that this provider does not manage.
         list: () =>
           Effect.gen(function* () {
-            return yield* ec2.describeRouteTables.pages({}).pipe(
-              Stream.runCollect,
-              Effect.map((chunk) =>
-                Array.from(chunk).flatMap((page) =>
+            return yield* client.listRouteTables().pipe(
+              Effect.map((pages) =>
+                pages.flatMap((page) =>
                   (page.RouteTables ?? []).flatMap((rt) => {
                     const routeTableId = rt.RouteTableId;
-                    if (routeTableId === undefined) return [];
+                    if (!routeTableId || !isRouteTableId(routeTableId)) {
+                      return [];
+                    }
                     return (rt.Routes ?? [])
                       .filter((r) => r.GatewayId !== "local")
                       .map((r) => ({
-                        routeTableId: routeTableId as RouteTableId,
+                        routeTableId,
                         destinationCidrBlock: r.DestinationCidrBlock,
                         destinationIpv6CidrBlock: r.DestinationIpv6CidrBlock,
                         destinationPrefixListId: r.DestinationPrefixListId,
@@ -431,7 +550,9 @@ export const RouteProvider = () =>
                         natGatewayId: r.NatGatewayId,
                         instanceId: r.InstanceId,
                         networkInterfaceId: r.NetworkInterfaceId,
-                        vpcPeeringConnectionId: r.VpcPeeringConnectionId,
+                        vpcPeeringConnectionId: toVpcPeeringConnectionId(
+                          r.VpcPeeringConnectionId,
+                        ),
                         transitGatewayId: r.TransitGatewayId,
                         localGatewayId: r.LocalGatewayId,
                         carrierGatewayId: r.CarrierGatewayId,
@@ -445,7 +566,7 @@ export const RouteProvider = () =>
             );
           }),
 
-        delete: Effect.fn(function* ({ output, session }) {
+        delete: Effect.fn(function* ({ olds, output, session }) {
           const dest =
             output.destinationCidrBlock ||
             output.destinationIpv6CidrBlock ||
@@ -454,8 +575,24 @@ export const RouteProvider = () =>
 
           yield* session.note(`Deleting route: ${dest}`);
 
+          const observed = yield* describeRoute(
+            client,
+            output.routeTableId,
+            output,
+          );
+          if (!observed) return;
+          if (
+            !routeTargetMatches(observed, olds) ||
+            !routeTargetMatchesAttributes(observed, output)
+          ) {
+            return yield* new RouteIdentityDrift({
+              routeTableId: output.routeTableId,
+              destination: dest,
+            });
+          }
+
           // Delete the route
-          yield* ec2
+          yield* client
             .deleteRoute({
               RouteTableId: output.routeTableId,
               DestinationCidrBlock: output.destinationCidrBlock,
@@ -481,9 +618,13 @@ export const RouteProvider = () =>
 /**
  * Find a specific route in a route table
  */
-const describeRoute = (routeTableId: string, props: RouteProps) =>
+const describeRoute = <R>(
+  client: RouteClient<R>,
+  routeTableId: string,
+  props: RouteProps,
+) =>
   Effect.gen(function* () {
-    const result = yield* ec2
+    const result = yield* client
       .describeRouteTables({ RouteTableIds: [routeTableId] })
       .pipe(
         Effect.catchTag("InvalidRouteTableID.NotFound", () =>
@@ -512,3 +653,66 @@ const describeRoute = (routeTableId: string, props: RouteProps) =>
 
     return route;
   });
+
+const routeTargetMatches = (route: EC2.Route, props: RouteProps): boolean =>
+  route.GatewayId === (props.vpcEndpointId ?? props.gatewayId) &&
+  route.NatGatewayId === props.natGatewayId &&
+  route.InstanceId === props.instanceId &&
+  route.NetworkInterfaceId === props.networkInterfaceId &&
+  route.VpcPeeringConnectionId === props.vpcPeeringConnectionId &&
+  route.TransitGatewayId === props.transitGatewayId &&
+  route.LocalGatewayId === props.localGatewayId &&
+  route.CarrierGatewayId === props.carrierGatewayId &&
+  route.EgressOnlyInternetGatewayId === props.egressOnlyInternetGatewayId &&
+  route.CoreNetworkArn === props.coreNetworkArn;
+
+const routeTargetMatchesAttributes = (
+  route: EC2.Route,
+  attrs: Route["Attributes"],
+): boolean =>
+  route.GatewayId === attrs.gatewayId &&
+  route.NatGatewayId === attrs.natGatewayId &&
+  route.InstanceId === attrs.instanceId &&
+  route.NetworkInterfaceId === attrs.networkInterfaceId &&
+  route.VpcPeeringConnectionId === attrs.vpcPeeringConnectionId &&
+  route.TransitGatewayId === attrs.transitGatewayId &&
+  route.LocalGatewayId === attrs.localGatewayId &&
+  route.CarrierGatewayId === attrs.carrierGatewayId &&
+  route.EgressOnlyInternetGatewayId === attrs.egressOnlyInternetGatewayId &&
+  route.CoreNetworkArn === attrs.coreNetworkArn;
+
+const routeToAttributes = (
+  routeTableId: RouteTableId,
+  route: EC2.Route,
+): Route["Attributes"] => ({
+  routeTableId,
+  destinationCidrBlock: route.DestinationCidrBlock,
+  destinationIpv6CidrBlock: route.DestinationIpv6CidrBlock,
+  destinationPrefixListId: route.DestinationPrefixListId,
+  origin: route.Origin ?? "CreateRoute",
+  state: route.State ?? "active",
+  gatewayId: route.GatewayId,
+  natGatewayId: route.NatGatewayId,
+  instanceId: route.InstanceId,
+  networkInterfaceId: route.NetworkInterfaceId,
+  vpcPeeringConnectionId: toVpcPeeringConnectionId(
+    route.VpcPeeringConnectionId,
+  ),
+  transitGatewayId: route.TransitGatewayId,
+  localGatewayId: route.LocalGatewayId,
+  carrierGatewayId: route.CarrierGatewayId,
+  egressOnlyInternetGatewayId: route.EgressOnlyInternetGatewayId,
+  coreNetworkArn: route.CoreNetworkArn,
+});
+
+const isRouteTableId = (value: string): value is RouteTableId =>
+  /^rtb-[A-Za-z0-9]+$/.test(value);
+
+const toVpcPeeringConnectionId = (
+  value: string | undefined,
+): VpcPeeringConnectionId | undefined =>
+  value && isVpcPeeringConnectionId(value) ? value : undefined;
+
+const isVpcPeeringConnectionId = (
+  value: string,
+): value is VpcPeeringConnectionId => /^pcx-[A-Za-z0-9]+$/.test(value);

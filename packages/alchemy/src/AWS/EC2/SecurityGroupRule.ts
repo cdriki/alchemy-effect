@@ -1,12 +1,24 @@
+import { Credentials } from "@distilled.cloud/aws/Credentials";
 import * as ec2 from "@distilled.cloud/aws/ec2";
+import { Region } from "@distilled.cloud/aws/Region";
+import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
+import * as Result from "effect/Result";
+import * as Schedule from "effect/Schedule";
 import * as Stream from "effect/Stream";
+import type * as HttpClient from "effect/unstable/http/HttpClient";
 
+import { Unowned } from "../../AdoptPolicy.ts";
 import { isResolved } from "../../Diff.ts";
 import * as Provider from "../../Provider.ts";
 import { Resource } from "../../Resource.ts";
 import type { Providers } from "../Providers.ts";
-import { createInternalTags, createTagsList, diffTags } from "../../Tags.ts";
+import {
+  createInternalTags,
+  createTagsList,
+  diffTags,
+  hasTags,
+} from "../../Tags.ts";
 import type { SecurityGroupId } from "./SecurityGroup.ts";
 
 export type SecurityGroupRuleId<ID extends string = string> = `sgr-${ID}`;
@@ -137,6 +149,10 @@ export interface SecurityGroupRule extends Resource<
      * The description.
      */
     description?: string | undefined;
+    /**
+     * Tags assigned to the rule, including Alchemy ownership tags.
+     */
+    tags?: Record<string, string>;
   },
   never,
   Providers
@@ -280,88 +296,258 @@ export interface SecurityGroupRule extends Resource<
  * For ICMP the port fields carry the type and code: type `8` / code `0` is an
  * echo request (ping). Use `fromPort: -1, toPort: -1` to allow every ICMP
  * type/code instead.
+ *
+ * Foreign standalone rules are deliberately non-adoptable because AWS cannot
+ * atomically transfer rule ownership. Recreate them with Alchemy ownership
+ * tags before managing them through this resource.
  */
 export const SecurityGroupRule = Resource<SecurityGroupRule>(
   "AWS.EC2.SecurityGroupRule",
 );
 
+export class SecurityGroupRuleIdentityConflict extends Data.TaggedError(
+  "SecurityGroupRuleIdentityConflict",
+)<{ groupId: string }> {}
+
+export class SecurityGroupRuleForeign extends Data.TaggedError(
+  "SecurityGroupRuleForeign",
+)<{ securityGroupRuleId: string }> {}
+
+export class SecurityGroupRuleAdoptionUnsupported extends Data.TaggedError(
+  "SecurityGroupRuleAdoptionUnsupported",
+)<{ securityGroupRuleId: string; message: string }> {}
+
+export class SecurityGroupRuleIdentityDrift extends Data.TaggedError(
+  "SecurityGroupRuleIdentityDrift",
+)<{ securityGroupRuleId: string }> {}
+
+export class SecurityGroupRuleInvalidResponse extends Data.TaggedError(
+  "SecurityGroupRuleInvalidResponse",
+)<{ message: string }> {}
+
+export class SecurityGroupRuleVisibilityPending extends Data.TaggedError(
+  "SecurityGroupRuleVisibilityPending",
+)<{ securityGroupRuleId: string }> {}
+
+export interface SecurityGroupRuleClient<R = never> {
+  describeSecurityGroupRules(
+    input: ec2.DescribeSecurityGroupRulesRequest,
+  ): Effect.Effect<
+    ec2.DescribeSecurityGroupRulesResult,
+    ec2.DescribeSecurityGroupRulesError,
+    R
+  >;
+  listSecurityGroupRules(): Effect.Effect<
+    ReadonlyArray<ec2.DescribeSecurityGroupRulesResult>,
+    ec2.DescribeSecurityGroupRulesError,
+    R
+  >;
+  authorizeSecurityGroupIngress(
+    input: ec2.AuthorizeSecurityGroupIngressRequest,
+  ): Effect.Effect<
+    ec2.AuthorizeSecurityGroupIngressResult,
+    ec2.AuthorizeSecurityGroupIngressError,
+    R
+  >;
+  authorizeSecurityGroupEgress(
+    input: ec2.AuthorizeSecurityGroupEgressRequest,
+  ): Effect.Effect<
+    ec2.AuthorizeSecurityGroupEgressResult,
+    ec2.AuthorizeSecurityGroupEgressError,
+    R
+  >;
+  modifySecurityGroupRules(
+    input: ec2.ModifySecurityGroupRulesRequest,
+  ): Effect.Effect<
+    ec2.ModifySecurityGroupRulesResult,
+    ec2.ModifySecurityGroupRulesError,
+    R
+  >;
+  createTags(
+    input: ec2.CreateTagsRequest,
+  ): Effect.Effect<ec2.CreateTagsResponse, ec2.CreateTagsError, R>;
+  deleteTags(
+    input: ec2.DeleteTagsRequest,
+  ): Effect.Effect<ec2.DeleteTagsResponse, ec2.DeleteTagsError, R>;
+  revokeSecurityGroupIngress(
+    input: ec2.RevokeSecurityGroupIngressRequest,
+  ): Effect.Effect<
+    ec2.RevokeSecurityGroupIngressResult,
+    ec2.RevokeSecurityGroupIngressError,
+    R
+  >;
+  revokeSecurityGroupEgress(
+    input: ec2.RevokeSecurityGroupEgressRequest,
+  ): Effect.Effect<
+    ec2.RevokeSecurityGroupEgressResult,
+    ec2.RevokeSecurityGroupEgressError,
+    R
+  >;
+}
+
+const defaultSecurityGroupRuleClient: SecurityGroupRuleClient<
+  Credentials | Region | HttpClient.HttpClient
+> = {
+  describeSecurityGroupRules: ec2.describeSecurityGroupRules,
+  listSecurityGroupRules: () =>
+    ec2.describeSecurityGroupRules.pages({}).pipe(
+      Stream.runCollect,
+      Effect.map((pages) => Array.from(pages)),
+    ),
+  authorizeSecurityGroupIngress: ec2.authorizeSecurityGroupIngress,
+  authorizeSecurityGroupEgress: ec2.authorizeSecurityGroupEgress,
+  modifySecurityGroupRules: ec2.modifySecurityGroupRules,
+  createTags: ec2.createTags,
+  deleteTags: ec2.deleteTags,
+  revokeSecurityGroupIngress: ec2.revokeSecurityGroupIngress,
+  revokeSecurityGroupEgress: ec2.revokeSecurityGroupEgress,
+};
+
+const defaultVisibilitySchedule = Schedule.max([
+  Schedule.exponential(100),
+  Schedule.recurs(8),
+]);
+
 export const SecurityGroupRuleProvider = () =>
+  makeSecurityGroupRuleProvider(
+    defaultSecurityGroupRuleClient,
+    defaultVisibilitySchedule,
+  );
+
+export const SecurityGroupRuleProviderWithClient = (
+  client: SecurityGroupRuleClient,
+  visibilitySchedule: Schedule.Schedule<unknown> = Schedule.recurs(8),
+) => makeSecurityGroupRuleProvider(client, visibilitySchedule);
+
+const makeSecurityGroupRuleProvider = <R>(
+  client: SecurityGroupRuleClient<R>,
+  visibilitySchedule: Schedule.Schedule<unknown>,
+) =>
   Provider.effect(
     SecurityGroupRule,
     Effect.gen(function* () {
-      const createTags = Effect.fn(function* (
-        id: string,
-        tags?: Record<string, string>,
-      ) {
-        return {
-          Name: id,
-          ...(yield* createInternalTags(id)),
-          ...tags,
-        };
-      });
-
       const describeRule = (ruleId: string) =>
-        ec2.describeSecurityGroupRules({ SecurityGroupRuleIds: [ruleId] }).pipe(
-          Effect.map((r) => r.SecurityGroupRules?.[0]),
+        client
+          .describeSecurityGroupRules({ SecurityGroupRuleIds: [ruleId] })
+          .pipe(
+            Effect.catchTag("InvalidSecurityGroupRuleId.NotFound", () =>
+              Effect.succeed({ SecurityGroupRules: [] }),
+            ),
+            Effect.map((r) => r.SecurityGroupRules?.[0]),
+          );
+
+      const requireOwnedRule = (
+        ruleId: string,
+        internalTags: Record<string, string>,
+      ) =>
+        describeRule(ruleId).pipe(
           Effect.flatMap((rule) =>
-            rule
+            rule && hasTags(internalTags, ownedTags(rule.Tags))
               ? Effect.succeed(rule)
-              : Effect.fail(
-                  new Error(`Security Group Rule ${ruleId} not found`),
-                ),
+              : new SecurityGroupRuleVisibilityPending({
+                  securityGroupRuleId: ruleId,
+                }),
           ),
+          Effect.retry({
+            while: (error) =>
+              error instanceof SecurityGroupRuleVisibilityPending,
+            schedule: visibilitySchedule,
+          }),
         );
 
-      const toAttrs = (
-        rule: Awaited<
-          ReturnType<
-            typeof describeRule extends (
-              ...args: any
-            ) => Effect.Effect<infer R, any, any>
-              ? () => Promise<R>
-              : never
-          >
-        >,
-      ): SecurityGroupRule["Attributes"] => ({
-        securityGroupRuleId: rule.SecurityGroupRuleId as SecurityGroupRuleId,
-        groupId: rule.GroupId as SecurityGroupId,
-        groupOwnerId: rule.GroupOwnerId!,
-        isEgress: rule.IsEgress as boolean,
-        ipProtocol: rule.IpProtocol!,
-        fromPort: rule.FromPort,
-        toPort: rule.ToPort,
-        cidrIpv4: rule.CidrIpv4,
-        cidrIpv6: rule.CidrIpv6,
-        referencedGroupId: rule.ReferencedGroupInfo?.GroupId,
-        prefixListId: rule.PrefixListId,
-        description: rule.Description,
+      const toAttrs = Effect.fn(function* (rule: ec2.SecurityGroupRule) {
+        if (!isSecurityGroupRuleId(rule.SecurityGroupRuleId)) {
+          return yield* new SecurityGroupRuleInvalidResponse({
+            message: `Invalid security group rule id: ${rule.SecurityGroupRuleId ?? "missing"}`,
+          });
+        }
+        if (!isSecurityGroupId(rule.GroupId)) {
+          return yield* new SecurityGroupRuleInvalidResponse({
+            message: `Invalid security group id: ${rule.GroupId ?? "missing"}`,
+          });
+        }
+        if (
+          rule.GroupOwnerId === undefined ||
+          rule.IsEgress === undefined ||
+          rule.IpProtocol === undefined
+        ) {
+          return yield* new SecurityGroupRuleInvalidResponse({
+            message: `Security group rule ${rule.SecurityGroupRuleId} has incomplete attributes`,
+          });
+        }
+        const attrs: SecurityGroupRule["Attributes"] = {
+          securityGroupRuleId: rule.SecurityGroupRuleId,
+          groupId: rule.GroupId,
+          groupOwnerId: rule.GroupOwnerId,
+          isEgress: rule.IsEgress,
+          ipProtocol: rule.IpProtocol,
+          fromPort: rule.FromPort,
+          toPort: rule.ToPort,
+          cidrIpv4: rule.CidrIpv4,
+          cidrIpv6: rule.CidrIpv6,
+          referencedGroupId: rule.ReferencedGroupInfo?.GroupId,
+          prefixListId: rule.PrefixListId,
+          description: rule.Description,
+          tags: Object.fromEntries(
+            ownedTags(rule.Tags).map((tag) => [tag.Key, tag.Value]),
+          ),
+        };
+        return attrs;
       });
+
+      const findExactRules = (props: SecurityGroupRuleProps) =>
+        client
+          .listSecurityGroupRules()
+          .pipe(
+            Effect.map((pages) =>
+              pages
+                .flatMap((page) => page.SecurityGroupRules ?? [])
+                .filter((rule) => ruleMatchesProps(rule, props)),
+            ),
+          );
 
       return {
         stables: ["securityGroupRuleId", "groupOwnerId"],
 
-        read: Effect.fn(function* ({ output }) {
-          if (!output) return undefined;
-          const rule = yield* describeRule(output.securityGroupRuleId);
-          return toAttrs(rule);
+        read: Effect.fn(function* ({ id, olds, output }) {
+          let foundByCachedId = false;
+          let rule = output
+            ? yield* describeRule(output.securityGroupRuleId)
+            : undefined;
+          foundByCachedId = rule !== undefined;
+          if (!rule) {
+            const matches = yield* findExactRules(olds);
+            if (matches.length > 1) {
+              return yield* new SecurityGroupRuleIdentityConflict({
+                groupId: olds.groupId,
+              });
+            }
+            rule = matches[0];
+          }
+          if (!rule) return undefined;
+          if (foundByCachedId && !ruleMatchesProps(rule, olds)) {
+            return yield* new SecurityGroupRuleIdentityDrift({
+              securityGroupRuleId: output?.securityGroupRuleId ?? "unknown",
+            });
+          }
+          const attrs = yield* toAttrs(rule);
+          const internalTags = yield* createInternalTags(id);
+          if (!hasTags(internalTags, ownedTags(rule.Tags))) {
+            return yield* adoptionUnsupported(attrs.securityGroupRuleId);
+          }
+          return attrs;
         }),
 
         // Account/region-scoped: every rule is enumerable via
         // describeSecurityGroupRules with no filter. Paginate exhaustively.
         list: () =>
-          ec2.describeSecurityGroupRules.pages({}).pipe(
-            Stream.runCollect,
-            Effect.map((chunk) =>
-              Array.from(chunk).flatMap((page) =>
-                (page.SecurityGroupRules ?? [])
-                  .filter(
-                    (
-                      rule,
-                    ): rule is ec2.SecurityGroupRule & {
-                      SecurityGroupRuleId: string;
-                    } => rule.SecurityGroupRuleId != null,
-                  )
-                  .map((rule) => toAttrs(rule)),
+          client.listSecurityGroupRules().pipe(
+            Effect.flatMap((chunk) =>
+              Effect.forEach(
+                chunk
+                  .flatMap((page) => page.SecurityGroupRules ?? [])
+                  .filter((rule) => hasAlchemyOwnershipTags(rule.Tags)),
+                (rule) => toAttrs(rule),
               ),
             ),
           ),
@@ -386,7 +572,15 @@ export const SecurityGroupRuleProvider = () =>
         }),
 
         reconcile: Effect.fn(function* ({ id, news, output, session }) {
-          const desiredTags = yield* createTags(id, news.tags);
+          if (output && Unowned.is(output)) {
+            return yield* adoptionUnsupported(output.securityGroupRuleId);
+          }
+          const internalTags = yield* createInternalTags(id);
+          const desiredTags = {
+            Name: id,
+            ...news.tags,
+            ...internalTags,
+          };
 
           const ipPermission = {
             IpProtocol: news.ipProtocol,
@@ -401,7 +595,7 @@ export const SecurityGroupRuleProvider = () =>
             UserIdGroupPairs: news.referencedGroupId
               ? [
                   {
-                    GroupId: news.referencedGroupId as string,
+                    GroupId: news.referencedGroupId,
                     Description: news.description,
                   },
                 ]
@@ -409,7 +603,7 @@ export const SecurityGroupRuleProvider = () =>
             PrefixListIds: news.prefixListId
               ? [
                   {
-                    PrefixListId: news.prefixListId as string,
+                    PrefixListId: news.prefixListId,
                     Description: news.description,
                   },
                 ]
@@ -420,54 +614,109 @@ export const SecurityGroupRuleProvider = () =>
           // create. SG rule identity is the SecurityGroupRuleId.
           let observed: ec2.SecurityGroupRule | undefined;
           if (output?.securityGroupRuleId) {
-            const lookup = yield* ec2
-              .describeSecurityGroupRules({
-                SecurityGroupRuleIds: [output.securityGroupRuleId],
-              })
-              .pipe(
-                Effect.catchTag("InvalidSecurityGroupRuleId.NotFound", () =>
-                  Effect.succeed({ SecurityGroupRules: [] }),
-                ),
-              );
-            observed = lookup.SecurityGroupRules?.[0];
+            observed = yield* describeRule(output.securityGroupRuleId);
+            if (observed && !ruleMatchesProps(observed, news)) {
+              return yield* new SecurityGroupRuleIdentityDrift({
+                securityGroupRuleId: output.securityGroupRuleId,
+              });
+            }
+          }
+          if (!observed) {
+            const matches = yield* findExactRules(news);
+            if (matches.length > 1) {
+              return yield* new SecurityGroupRuleIdentityConflict({
+                groupId: news.groupId,
+              });
+            }
+            observed = matches[0];
+          }
+          if (observed && !hasTags(internalTags, ownedTags(observed.Tags))) {
+            return yield* adoptionUnsupported(
+              observed.SecurityGroupRuleId ?? "unknown",
+            );
           }
 
           // Ensure — Authorize{Ingress,Egress} when missing.
           if (observed === undefined) {
             yield* session.note("Creating Security Group Rule...");
-            const tagSpec = [
+            const tagSpec: ec2.TagSpecification[] = [
               {
-                ResourceType: "security-group-rule" as const,
+                ResourceType: "security-group-rule",
                 Tags: createTagsList(desiredTags),
               },
             ];
-            const result =
+            const result = yield* Effect.result(
               news.type === "ingress"
-                ? yield* ec2.authorizeSecurityGroupIngress({
-                    GroupId: news.groupId as string,
+                ? client.authorizeSecurityGroupIngress({
+                    GroupId: news.groupId,
                     IpPermissions: [ipPermission],
                     TagSpecifications: tagSpec,
                     DryRun: false,
                   })
-                : yield* ec2.authorizeSecurityGroupEgress({
-                    GroupId: news.groupId as string,
+                : client.authorizeSecurityGroupEgress({
+                    GroupId: news.groupId,
                     IpPermissions: [ipPermission],
                     TagSpecifications: tagSpec,
                     DryRun: false,
-                  });
-            const newRuleId =
-              result.SecurityGroupRules?.[0]?.SecurityGroupRuleId!;
-            yield* session.note(`Security Group Rule created: ${newRuleId}`);
-            observed = yield* describeRule(newRuleId);
+                  }),
+            );
+            if (Result.isSuccess(result)) {
+              const newRuleId =
+                result.success.SecurityGroupRules?.[0]?.SecurityGroupRuleId;
+              if (!isSecurityGroupRuleId(newRuleId)) {
+                return yield* new SecurityGroupRuleInvalidResponse({
+                  message: "AuthorizeSecurityGroup returned no valid rule id",
+                });
+              }
+              yield* session.note(`Security Group Rule created: ${newRuleId}`);
+              observed = yield* requireOwnedRule(newRuleId, internalTags);
+            } else if (result.failure._tag === "InvalidPermission.Duplicate") {
+              const matches = yield* findExactRules(news).pipe(
+                Effect.flatMap((matches) =>
+                  matches.length > 0
+                    ? Effect.succeed(matches)
+                    : new SecurityGroupRuleVisibilityPending({
+                        securityGroupRuleId: "duplicate",
+                      }),
+                ),
+                Effect.retry({
+                  while: (error) =>
+                    error instanceof SecurityGroupRuleVisibilityPending,
+                  schedule: visibilitySchedule,
+                }),
+              );
+              if (matches.length > 1) {
+                return yield* new SecurityGroupRuleIdentityConflict({
+                  groupId: news.groupId,
+                });
+              }
+              observed = matches[0];
+            } else {
+              return yield* Effect.fail(result.failure);
+            }
           }
 
-          const ruleId = observed.SecurityGroupRuleId!;
+          const ruleId = observed.SecurityGroupRuleId;
+          if (!isSecurityGroupRuleId(ruleId)) {
+            return yield* new SecurityGroupRuleInvalidResponse({
+              message: `Invalid security group rule id: ${ruleId ?? "missing"}`,
+            });
+          }
+
+          if (!ruleMatchesProps(observed, news)) {
+            return yield* new SecurityGroupRuleIdentityDrift({
+              securityGroupRuleId: ruleId,
+            });
+          }
+          if (!hasTags(internalTags, ownedTags(observed.Tags))) {
+            return yield* adoptionUnsupported(ruleId);
+          }
 
           // Sync description — modifySecurityGroupRules patches the
           // mutable description in place when it drifts.
           if ((observed.Description ?? undefined) !== news.description) {
-            yield* ec2.modifySecurityGroupRules({
-              GroupId: news.groupId as string,
+            yield* client.modifySecurityGroupRules({
+              GroupId: news.groupId,
               SecurityGroupRules: [
                 {
                   SecurityGroupRuleId: ruleId,
@@ -477,10 +726,8 @@ export const SecurityGroupRuleProvider = () =>
                     ToPort: news.toPort,
                     CidrIpv4: news.cidrIpv4,
                     CidrIpv6: news.cidrIpv6,
-                    ReferencedGroupId: news.referencedGroupId as
-                      | string
-                      | undefined,
-                    PrefixListId: news.prefixListId as string | undefined,
+                    ReferencedGroupId: news.referencedGroupId,
+                    PrefixListId: news.prefixListId,
                     Description: news.description,
                   },
                 },
@@ -490,18 +737,18 @@ export const SecurityGroupRuleProvider = () =>
 
           // Sync tags — observed cloud tags vs desired.
           const currentTags = Object.fromEntries(
-            (observed.Tags ?? []).map((t) => [t.Key!, t.Value!]),
-          ) as Record<string, string>;
+            ownedTags(observed.Tags).map((tag) => [tag.Key, tag.Value]),
+          );
           const { removed, upsert } = diffTags(currentTags, desiredTags);
           if (removed.length > 0) {
-            yield* ec2.deleteTags({
+            yield* client.deleteTags({
               Resources: [ruleId],
               Tags: removed.map((key) => ({ Key: key })),
               DryRun: false,
             });
           }
           if (upsert.length > 0) {
-            yield* ec2.createTags({
+            yield* client.createTags({
               Resources: [ruleId],
               Tags: upsert,
               DryRun: false,
@@ -509,24 +756,44 @@ export const SecurityGroupRuleProvider = () =>
           }
 
           // Re-read final state.
-          const final = yield* describeRule(ruleId);
-          return toAttrs(final);
+          const final = yield* requireOwnedRule(ruleId, internalTags);
+          if (!ruleMatchesProps(final, news)) {
+            return yield* new SecurityGroupRuleIdentityDrift({
+              securityGroupRuleId: ruleId,
+            });
+          }
+          return yield* toAttrs(final);
         }),
 
-        delete: Effect.fn(function* ({ olds, output, session }) {
+        delete: Effect.fn(function* ({ id, output, session }) {
           const ruleId = output.securityGroupRuleId;
-          const groupId = (output.groupId ?? olds?.groupId) as string;
-          // Prefer the observed attribute (`isEgress`) — `olds` may be the
-          // listed Attributes (e.g. during nuke) rather than the Props shape,
-          // in which case `olds.type` is undefined.
-          const isEgress = output.isEgress ?? olds?.type !== "ingress";
+          const groupId = output.groupId;
+          const isEgress = output.isEgress;
 
           yield* session.note(`Deleting Security Group Rule: ${ruleId}`);
+
+          const observed = yield* describeRule(ruleId);
+          if (!observed) return;
+          if (!ruleMatchesAttributes(observed, output)) {
+            return yield* new SecurityGroupRuleIdentityDrift({
+              securityGroupRuleId: ruleId,
+            });
+          }
+          const expectedOwnership = yield* createInternalTags(id);
+          if (
+            (output.tags !== undefined &&
+              !hasRecordTags(expectedOwnership, output.tags)) ||
+            !hasTags(expectedOwnership, ownedTags(observed.Tags))
+          ) {
+            return yield* new SecurityGroupRuleForeign({
+              securityGroupRuleId: ruleId,
+            });
+          }
 
           // The whole security group may already be gone, taking its rules
           // with it (InvalidGroup.NotFound) — the rule is deleted either way.
           if (isEgress) {
-            yield* ec2
+            yield* client
               .revokeSecurityGroupEgress({
                 GroupId: groupId,
                 SecurityGroupRuleIds: [ruleId],
@@ -540,7 +807,7 @@ export const SecurityGroupRuleProvider = () =>
                 Effect.catchTag("InvalidGroup.NotFound", () => Effect.void),
               );
           } else {
-            yield* ec2
+            yield* client
               .revokeSecurityGroupIngress({
                 GroupId: groupId,
                 SecurityGroupRuleIds: [ruleId],
@@ -555,8 +822,95 @@ export const SecurityGroupRuleProvider = () =>
               );
           }
 
+          yield* describeRule(ruleId).pipe(
+            Effect.flatMap((rule) =>
+              rule === undefined
+                ? Effect.void
+                : new SecurityGroupRuleVisibilityPending({
+                    securityGroupRuleId: ruleId,
+                  }),
+            ),
+            Effect.retry({
+              while: (error) =>
+                error instanceof SecurityGroupRuleVisibilityPending,
+              schedule: visibilitySchedule,
+            }),
+          );
+
           yield* session.note(`Security Group Rule ${ruleId} deleted`);
         }),
       };
     }),
   );
+
+const ruleMatchesProps = (
+  rule: ec2.SecurityGroupRule,
+  props: SecurityGroupRuleProps,
+): boolean =>
+  rule.GroupId === props.groupId &&
+  rule.IsEgress === (props.type === "egress") &&
+  rule.IpProtocol === props.ipProtocol &&
+  rule.FromPort === props.fromPort &&
+  rule.ToPort === props.toPort &&
+  rule.CidrIpv4 === props.cidrIpv4 &&
+  rule.CidrIpv6 === props.cidrIpv6 &&
+  rule.ReferencedGroupInfo?.GroupId === props.referencedGroupId &&
+  rule.PrefixListId === props.prefixListId;
+
+const ruleMatchesAttributes = (
+  rule: ec2.SecurityGroupRule,
+  attrs: SecurityGroupRule["Attributes"],
+): boolean =>
+  rule.GroupId === attrs.groupId &&
+  rule.IsEgress === attrs.isEgress &&
+  rule.IpProtocol === attrs.ipProtocol &&
+  rule.FromPort === attrs.fromPort &&
+  rule.ToPort === attrs.toPort &&
+  rule.CidrIpv4 === attrs.cidrIpv4 &&
+  rule.CidrIpv6 === attrs.cidrIpv6 &&
+  rule.ReferencedGroupInfo?.GroupId === attrs.referencedGroupId &&
+  rule.PrefixListId === attrs.prefixListId;
+
+const hasAlchemyOwnershipTags = (tags: ec2.Tag[] | undefined): boolean => {
+  const record = Object.fromEntries(
+    ownedTags(tags).map((tag) => [tag.Key, tag.Value]),
+  );
+  return (
+    record["alchemy::stack"] !== undefined &&
+    record["alchemy::stage"] !== undefined &&
+    record["alchemy::id"] !== undefined
+  );
+};
+
+interface OwnedTag {
+  Key: string;
+  Value: string;
+}
+
+const ownedTags = (tags: ec2.Tag[] | undefined): OwnedTag[] =>
+  (tags ?? []).filter(
+    (tag): tag is OwnedTag => tag.Key !== undefined && tag.Value !== undefined,
+  );
+
+const hasRecordTags = (
+  expected: Record<string, string>,
+  actual: Record<string, string>,
+): boolean =>
+  Object.entries(expected).every(([key, value]) => actual[key] === value);
+
+const adoptionUnsupported = (securityGroupRuleId: string) =>
+  new SecurityGroupRuleAdoptionUnsupported({
+    securityGroupRuleId,
+    message:
+      "Foreign security group rules cannot be adopted; recreate the rule with matching Alchemy ownership tags",
+  });
+
+const isSecurityGroupRuleId = (
+  value: string | undefined,
+): value is SecurityGroupRuleId =>
+  value !== undefined && /^sgr-[A-Za-z0-9]+$/.test(value);
+
+const isSecurityGroupId = (
+  value: string | undefined,
+): value is SecurityGroupId =>
+  value !== undefined && /^sg-[A-Za-z0-9]+$/.test(value);
