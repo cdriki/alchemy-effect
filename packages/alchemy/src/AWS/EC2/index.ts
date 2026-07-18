@@ -14,6 +14,7 @@ export {
   RouteIdentityCollision,
   RouteIdentityDrift,
   RouteInvalidResponse,
+  RouteInvalidVpcPeeringConnectionId,
   RouteProvider,
 } from "./Route.ts";
 export type { RouteProps } from "./Route.ts";

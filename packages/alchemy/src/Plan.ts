@@ -30,7 +30,6 @@ import {
   type NoopDiff,
   type UpdateDiff,
 } from "./Diff.ts";
-import { parseFqn } from "./FQN.ts";
 import { generateInstanceId, InstanceId } from "./InstanceId.ts";
 import * as Output from "./Output.ts";
 import {
@@ -1071,6 +1070,11 @@ export const make = <A>(
                   message: `Cannot recover resource '${fqn}' because persisted deleting props are unavailable`,
                 });
               }
+              if (!provider.read) {
+                return yield* new ReadIdentityUnavailable({
+                  message: `Cannot recover resource '${fqn}' because the provider cannot revalidate an interrupted deletion`,
+                });
+              }
               oldState = {
                 ...deletingState,
                 status: "creating",
@@ -1086,8 +1090,7 @@ export const make = <A>(
             if (
               oldState?.status === "replaced" &&
               oldState.old.status === "deleting" &&
-              oldState.old.removalPolicy !== "retain" &&
-              provider.read
+              oldState.old.removalPolicy !== "retain"
             ) {
               const replacedState = oldState;
               const deletingGeneration = replacedState.old;
@@ -1095,6 +1098,11 @@ export const make = <A>(
               if (deletingProps === undefined) {
                 return yield* new ReadIdentityUnavailable({
                   message: `Cannot resume replacement cleanup for '${fqn}' because persisted deleting props are unavailable`,
+                });
+              }
+              if (!provider.read) {
+                return yield* new ReadIdentityUnavailable({
+                  message: `Cannot resume replacement cleanup for '${fqn}' because the provider cannot revalidate an interrupted deletion`,
                 });
               }
               const observed = yield* provider
@@ -1637,7 +1645,6 @@ export const make = <A>(
               fqn,
             });
             if (!isActionState(persisted)) return;
-            const { logicalId } = parseFqn(fqn);
             return [
               fqn,
               {
@@ -1649,7 +1656,7 @@ export const make = <A>(
                   Kind: "action",
                   Namespace: persisted.namespace,
                   FQN: fqn,
-                  LogicalId: logicalId,
+                  LogicalId: persisted.logicalId,
                   Type: persisted.actionType,
                   Input: persisted.input,
                   Captures: {},
@@ -1680,20 +1687,24 @@ export const make = <A>(
             if (persisted === undefined || isActionState(persisted)) return;
             let oldState: ResourceState = persisted;
             {
-              const { logicalId } = parseFqn(fqn);
+              const logicalId = oldState.logicalId;
               const resourceType = oldState.resourceType;
               const provider = yield* findProviderByType(resourceType);
               if (
                 oldState.status === "replaced" &&
                 oldState.old.status === "deleting" &&
-                oldState.old.removalPolicy !== "retain" &&
-                provider.read
+                oldState.old.removalPolicy !== "retain"
               ) {
                 const replacedState = oldState;
                 const deletingGeneration = replacedState.old;
                 if (deletingGeneration.props === undefined) {
                   return yield* new ReadIdentityUnavailable({
                     message: `Cannot resume replacement cleanup for '${fqn}' because persisted deleting props are unavailable`,
+                  });
+                }
+                if (!provider.read) {
+                  return yield* new ReadIdentityUnavailable({
+                    message: `Cannot resume replacement cleanup for '${fqn}' because the provider cannot revalidate an interrupted deletion`,
                   });
                 }
                 const observed = yield* provider
@@ -1781,6 +1792,10 @@ export const make = <A>(
                       ? accepted.attributes
                       : undefined,
                   );
+                } else if (oldState.status === "deleting") {
+                  return yield* new ReadIdentityUnavailable({
+                    message: `Cannot delete resource '${fqn}' because the provider cannot revalidate an interrupted deletion`,
+                  });
                 } else if (oldState.attr === undefined) {
                   deletionState = withDeletionAttributes(oldState, undefined);
                 }

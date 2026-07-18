@@ -30,6 +30,7 @@ type RpcSerializedStream<Success, _Error> = ReadableStream<Success>;
 
 type RpcSerializedExit<Success, Error> =
   | { _tag: "Success"; result: RpcSerializedSuccess<Success> }
+  | { _tag: "Success"; value: Success }
   | { _tag: "Failure"; cause: Array<RpcSerializedCause<Error>> };
 
 type RpcSerializedSuccess<Success> =
@@ -193,7 +194,9 @@ const unwrapRpcEffectHandler = <Args extends Array<any>, Success, Error>(
     (args) => Effect.promise(() => handler(args)),
     Effect.flatMap((exit): Exit.Exit<Success, Error> => {
       if (exit._tag === "Success") {
-        return Exit.succeed(deserializeSuccess(exit.result));
+        return Exit.succeed(
+          "result" in exit ? deserializeSuccess(exit.result) : exit.value,
+        );
       }
       return Exit.failCause(
         Cause.fromReasons(

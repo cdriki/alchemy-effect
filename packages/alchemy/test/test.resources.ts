@@ -900,6 +900,13 @@ export const DeleteFirstResource = Resource<DeleteFirstResource>(
 export const deleteFirstResourceProvider = () =>
   Provider.succeed(DeleteFirstResource, {
     list: () => Effect.succeed([]),
+    read: Effect.fn(function* ({ id, output }) {
+      const hooks = Option.getOrUndefined(
+        yield* Effect.serviceOption(TestResourceHooks),
+      );
+      if (hooks?.read) return (yield* hooks.read(id)) as any;
+      return output;
+    }),
     diff: Effect.fn(function* ({ news = {}, olds = {} }) {
       if (!isResolved(news)) return undefined;
       const n = news as DeleteFirstResourceProps;

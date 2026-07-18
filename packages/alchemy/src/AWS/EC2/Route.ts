@@ -9,12 +9,13 @@ import * as Stream from "effect/Stream";
 import type * as HttpClient from "effect/unstable/http/HttpClient";
 
 import { Unowned } from "../../AdoptPolicy.ts";
-import { isResolved, somePropsAreDifferent } from "../../Diff.ts";
+import { isResolved } from "../../Diff.ts";
 import * as Provider from "../../Provider.ts";
 import { Resource } from "../../Resource.ts";
 import type { Providers } from "../Providers.ts";
 import type { RouteTableId } from "./RouteTable.ts";
 import type { VpcPeeringConnectionId } from "./VpcPeeringConnection.ts";
+import { cidrEquals } from "./Cidr.ts";
 
 export interface RouteProps {
   /**
@@ -69,7 +70,7 @@ export interface RouteProps {
   /**
    * The ID of a VPC peering connection.
    */
-  vpcPeeringConnectionId?: VpcPeeringConnectionId;
+  vpcPeeringConnectionId?: string;
 
   /**
    * The ID of a transit gateway.
@@ -325,6 +326,10 @@ export class RouteInvalidResponse extends Data.TaggedError(
   "RouteInvalidResponse",
 )<{ routeTableId: string; destination: string }> {}
 
+export class RouteInvalidVpcPeeringConnectionId extends Data.TaggedError(
+  "RouteInvalidVpcPeeringConnectionId",
+)<{ vpcPeeringConnectionId: string }> {}
+
 export interface RouteClient<R = never> {
   describeRouteTables(
     input: EC2.DescribeRouteTablesRequest,
@@ -396,11 +401,15 @@ const makeRouteProvider = <R>(client: RouteClient<R>) =>
 
           // Destination change requires replacement
           if (
-            somePropsAreDifferent(olds, news, [
-              "destinationCidrBlock",
-              "destinationIpv6CidrBlock",
-              "destinationPrefixListId",
-            ])
+            !cidrEquals(
+              olds.destinationCidrBlock,
+              news.destinationCidrBlock,
+            ) ||
+            !cidrEquals(
+              olds.destinationIpv6CidrBlock,
+              news.destinationIpv6CidrBlock,
+            ) ||
+            olds.destinationPrefixListId !== news.destinationPrefixListId
           ) {
             return { action: "replace" };
           }
@@ -409,6 +418,14 @@ const makeRouteProvider = <R>(client: RouteClient<R>) =>
         }),
 
         reconcile: Effect.fn(function* ({ news, olds, output, session }) {
+          if (
+            news.vpcPeeringConnectionId !== undefined &&
+            !isVpcPeeringConnectionId(news.vpcPeeringConnectionId)
+          ) {
+            return yield* new RouteInvalidVpcPeeringConnectionId({
+              vpcPeeringConnectionId: news.vpcPeeringConnectionId,
+            });
+          }
           const dest =
             news.destinationCidrBlock ||
             news.destinationIpv6CidrBlock ||
@@ -640,10 +657,13 @@ const describeRoute = <R>(
     // Find the matching route
     const route = routeTable.Routes?.find((r) => {
       if (props.destinationCidrBlock) {
-        return r.DestinationCidrBlock === props.destinationCidrBlock;
+        return cidrEquals(r.DestinationCidrBlock, props.destinationCidrBlock);
       }
       if (props.destinationIpv6CidrBlock) {
-        return r.DestinationIpv6CidrBlock === props.destinationIpv6CidrBlock;
+        return cidrEquals(
+          r.DestinationIpv6CidrBlock,
+          props.destinationIpv6CidrBlock,
+        );
       }
       if (props.destinationPrefixListId) {
         return r.DestinationPrefixListId === props.destinationPrefixListId;

@@ -36,8 +36,12 @@ import {
   type Delete,
   type Plan,
 } from "./Plan.ts";
-import { findProviderByType, ReadIdentityUnavailable } from "./Provider.ts";
-import type { ResourceBinding } from "./Resource.ts";
+import {
+  findProviderByType,
+  ReadIdentityUnavailable,
+  type ProviderService,
+} from "./Provider.ts";
+import type { ResourceBinding, ResourceLike } from "./Resource.ts";
 import { Stack } from "./Stack.ts";
 import { Stage } from "./Stage.ts";
 import {
@@ -137,6 +141,66 @@ const instrumentLifecycle =
         },
       }),
     );
+
+const shouldAdoptResource = (resourceAdopt: boolean | undefined) =>
+  Effect.gen(function* () {
+    if (resourceAdopt !== undefined) return resourceAdopt;
+    const fromService = yield* Effect.serviceOption(AdoptPolicy);
+    if (Option.isSome(fromService)) return fromService.value;
+    const ctx = yield* Effect.serviceOption(AlchemyContext);
+    return Option.match(ctx, {
+      onNone: () => false,
+      onSome: (value) => value.adopt,
+    });
+  });
+
+const revalidateBeforeDelete = Effect.fn(function* (input: {
+  provider: Pick<ProviderService<ResourceLike>, "read">;
+  resourceAdopt: boolean | undefined;
+  fqn: string;
+  logicalId: string;
+  resourceType: string;
+  instanceId: string;
+  props: Record<string, any>;
+  output: Record<string, any> | undefined;
+  interrupted: boolean;
+  message: string;
+}) {
+  const read = input.provider.read;
+  if (!read) {
+    return yield* new ReadIdentityUnavailable({
+      message: `Cannot delete resource '${input.fqn}' because the provider cannot revalidate ownership`,
+    });
+  }
+  const observed = yield* read({
+    id: input.logicalId,
+    fqn: input.fqn,
+    instanceId: input.instanceId,
+    olds: input.props,
+    output: input.interrupted ? undefined : input.output,
+    recovery: input.interrupted || undefined,
+  }).pipe(
+    instrumentLifecycle(
+      "read",
+      input.fqn,
+      input.resourceType,
+      input.logicalId,
+      input.instanceId,
+    ),
+  );
+  if (observed === undefined) return undefined;
+  if (
+    Unowned.is(observed) &&
+    !(yield* shouldAdoptResource(input.resourceAdopt))
+  ) {
+    return yield* new OwnedBySomeoneElse({
+      message: input.message,
+      resourceType: input.resourceType,
+      logicalId: input.logicalId,
+    });
+  }
+  return stripUnowned(observed as Record<string, any>);
+});
 
 export const apply = <P extends Plan>(
   plan: P,
@@ -906,28 +970,124 @@ const executeNode = (
         // `created` state (rather than `replaced`) so Phase 2 has no old chain
         // left to drain. `delete` is required to be idempotent, so a re-run
         // after an interrupted apply simply re-converges.
+        const replaceOldGeneration = (
+          root: ReplacementOldResourceState,
+          instanceId: string,
+          replacement: ReplacementOldResourceState,
+        ): ReplacementOldResourceState => {
+          if (root.instanceId === instanceId) return replacement;
+          if (root.status === "replacing" || root.status === "replaced") {
+            return {
+              ...root,
+              old: replaceOldGeneration(root.old, instanceId, replacement),
+            };
+          }
+          if (root.status === "deleting" && root.replacementOld) {
+            return {
+              ...root,
+              replacementOld: replaceOldGeneration(
+                root.replacementOld,
+                instanceId,
+                replacement,
+              ),
+            };
+          }
+          return root;
+        };
+
         const deleteOldGenerations = (
           old: ReplacementOldResourceState,
         ): Effect.Effect<void, any, any> =>
           Effect.gen(function* () {
             const retain = node.resource.RemovalPolicy === "retain";
-            if (old.attr !== undefined && !retain) {
+            const nestedOld =
+              old.status === "deleting"
+                ? old.replacementOld
+                : old.status === "replacing" || old.status === "replaced"
+                  ? old.old
+                  : undefined;
+            let deleteAttr = old.attr;
+            if (
+              deleteAttr === undefined &&
+              !retain &&
+              old.status === "deleting" &&
+              !node.provider.read
+            ) {
+              return yield* new ReadIdentityUnavailable({
+                message: `Cannot replace resource '${fqn}' because the provider cannot revalidate an interrupted deletion`,
+              });
+            }
+            if (deleteAttr === undefined && !retain && node.provider.read) {
               if (old.props === undefined) {
                 return yield* new ReadIdentityUnavailable({
                   message: `Cannot replace resource '${fqn}' because persisted deleting props are unavailable`,
                 });
               }
-              yield* node.provider
-                .delete({
+              deleteAttr = yield* revalidateBeforeDelete({
+                provider: node.provider,
+                resourceAdopt: node.resource.Adopt,
+                fqn,
+                logicalId,
+                resourceType: node.resource.Type,
+                instanceId: old.instanceId,
+                props: old.props,
+                output: undefined,
+                interrupted: true,
+                message:
+                  `Cannot delete recovered replacement resource '${fqn}' (${node.resource.Type}): ` +
+                  "the cloud resource exists but ownership cannot be proven. " +
+                  "Re-run with `--adopt` (or wrap the effect in `adopt(true)`) to delete it.",
+              });
+            }
+            if (deleteAttr !== undefined && !retain) {
+              if (old.props === undefined) {
+                return yield* new ReadIdentityUnavailable({
+                  message: `Cannot replace resource '${fqn}' because persisted deleting props are unavailable`,
+                });
+              }
+              const interrupted = old.status === "deleting";
+              if (!interrupted) {
+                const deletingOld: DeletingResourceState = {
+                  ...old,
+                  status: "deleting",
+                  props: old.props,
+                  attr: deleteAttr,
+                  replacementOld: nestedOld,
+                };
+                replState = yield* commit<ReplacingResourceState>({
+                  ...replState,
+                  old: replaceOldGeneration(
+                    replState.old,
+                    old.instanceId,
+                    deletingOld,
+                  ),
+                });
+              }
+              const observed = yield* revalidateBeforeDelete({
+                provider: node.provider,
+                resourceAdopt: node.resource.Adopt,
+                fqn,
+                logicalId,
+                resourceType: node.resource.Type,
+                instanceId: old.instanceId,
+                props: old.props,
+                output: deleteAttr,
+                interrupted,
+                message:
+                  `Cannot delete replacement resource '${fqn}' (${node.resource.Type}): ` +
+                  "the cloud resource exists but ownership cannot be proven. " +
+                  "Re-run with `--adopt` (or wrap the effect in `adopt(true)`) to delete it.",
+              });
+              if (observed !== undefined) {
+                yield* node.provider.delete({
                   id: logicalId,
                   fqn,
                   instanceId: old.instanceId,
                   olds: old.props,
-                  output: old.attr,
+                  output: observed,
                   session: scopedSession,
                   bindings: [],
-                })
-                .pipe(
+                }).pipe(
                   instrumentLifecycle(
                     "delete",
                     fqn,
@@ -936,9 +1096,10 @@ const executeNode = (
                     old.instanceId,
                   ),
                 );
+              }
             }
-            if (old.status === "replacing" || old.status === "replaced") {
-              yield* deleteOldGenerations(old.old);
+            if (nestedOld) {
+              yield* deleteOldGenerations(nestedOld);
             }
           });
 
@@ -1540,16 +1701,6 @@ const collectGarbage = Effect.fn(function* (
   const stackName = stack.name;
   const stage = yield* Stage;
 
-  const shouldAdopt = Effect.gen(function* () {
-    const fromService = yield* Effect.serviceOption(AdoptPolicy);
-    if (Option.isSome(fromService)) return fromService.value;
-    const ctx = yield* Effect.serviceOption(AlchemyContext);
-    return Option.match(ctx, {
-      onNone: () => false,
-      onSome: (value) => value.adopt,
-    });
-  });
-
   // Task deletions are pure state drops — no body is invoked. Run them in
   // parallel before resource GC; tasks never have provider-side dependencies
   // to wait on.
@@ -1698,6 +1849,9 @@ const collectGarbage = Effect.fn(function* (
             }
 
             const replacedNode = isDeleteNode(node) ? undefined : node;
+            const interruptedDeletion = isDeleteNode(node)
+              ? node.state.status === "deleting"
+              : node.old.status === "deleting";
 
             // Honor `retain` for the old generation of a replacement, mirroring
             // the orphan-delete path above. Delete-node retain is already
@@ -1727,45 +1881,34 @@ const collectGarbage = Effect.fn(function* (
             //   - undefined      → nothing exists; dropping state is safe
             if (attr === undefined && !retainOldGeneration) {
               if (provider.read) {
-                const recovered = yield* provider
-                  .read({
-                    id: logicalId,
-                    fqn,
-                    instanceId,
-                    olds: props as never,
-                    output: undefined,
-                    recovery: true,
-                  })
-                  .pipe(
-                    instrumentLifecycle(
-                      "read",
-                      fqn,
-                      resourceType,
-                      logicalId,
-                      instanceId,
-                    ),
-                  );
-                if (recovered !== undefined) {
-                  if (Unowned.is(recovered)) {
-                    const resourceAdopt = isDeleteNode(node)
-                      ? node.resource.Adopt
-                      : plan.resources[fqn]?.resource.Adopt;
-                    const adoptThis = resourceAdopt ?? (yield* shouldAdopt);
-                    if (!adoptThis) {
-                      return yield* new OwnedBySomeoneElse({
-                        message:
-                          `Cannot delete recovered resource '${fqn}' (${resourceType}): ` +
-                          "the cloud resource exists but ownership cannot be " +
-                          "proven. Re-run with `--adopt` (or wrap the effect " +
-                          "in `adopt(true)`) to delete it.",
-                        resourceType,
-                        logicalId,
-                      });
-                    }
-                  }
-                  attr = stripUnowned(recovered as Record<string, any>);
+                if (props === undefined) {
+                  return yield* new ReadIdentityUnavailable({
+                    message: `Cannot delete resource '${fqn}' because persisted deleting props are unavailable`,
+                  });
                 }
+                attr = yield* revalidateBeforeDelete({
+                  provider,
+                  resourceAdopt: isDeleteNode(node)
+                    ? node.resource.Adopt
+                    : plan.resources[fqn]?.resource.Adopt,
+                  fqn,
+                  logicalId,
+                  resourceType,
+                  instanceId,
+                  props,
+                  output: undefined,
+                  interrupted: true,
+                  message:
+                    `Cannot delete recovered resource '${fqn}' (${resourceType}): ` +
+                    "the cloud resource exists but ownership cannot be proven. " +
+                    "Re-run with `--adopt` (or wrap the effect in `adopt(true)`) to delete it.",
+                });
               } else {
+                if (interruptedDeletion) {
+                  return yield* new ReadIdentityUnavailable({
+                    message: `Cannot delete resource '${fqn}' because the provider cannot revalidate an interrupted deletion`,
+                  });
+                }
                 yield* scopedSession.note(
                   "No attributes were recorded for this resource (its create " +
                     "was interrupted) and the provider does not implement " +
@@ -1835,17 +1978,36 @@ const collectGarbage = Effect.fn(function* (
                   message: `Cannot delete resource '${fqn}' because persisted deleting props are unavailable`,
                 });
               }
-              yield* provider
-                .delete({
+              const observed =
+                interruptedDeletion
+                  ? yield* revalidateBeforeDelete({
+                      provider,
+                      resourceAdopt: isDeleteNode(node)
+                        ? node.resource.Adopt
+                        : plan.resources[fqn]?.resource.Adopt,
+                      fqn,
+                      logicalId,
+                      resourceType,
+                      instanceId,
+                      props,
+                      output: attr,
+                      interrupted: interruptedDeletion,
+                      message:
+                        `Cannot delete resource '${fqn}' (${resourceType}): ` +
+                        "the cloud resource exists but ownership cannot be proven. " +
+                        "Re-run with `--adopt` (or wrap the effect in `adopt(true)`) to delete it.",
+                    })
+                  : attr;
+              if (observed !== undefined) {
+                yield* provider.delete({
                   id: logicalId,
                   fqn,
                   instanceId,
                   olds: props,
-                  output: attr,
+                  output: observed,
                   session: scopedSession,
                   bindings: [],
-                })
-                .pipe(
+                }).pipe(
                   instrumentLifecycle(
                     "delete",
                     fqn,
@@ -1854,6 +2016,7 @@ const collectGarbage = Effect.fn(function* (
                     instanceId,
                   ),
                 );
+              }
             }
 
             if (replacedNode === undefined) {

@@ -93,6 +93,10 @@ const makeClient = (
 ) => {
   const rules = [...initial];
   const calls: string[] = [];
+  const descriptionRequests: Array<
+    | EC2.UpdateSecurityGroupRuleDescriptionsIngressRequest
+    | EC2.UpdateSecurityGroupRuleDescriptionsEgressRequest
+  > = [];
   const visibility: string[] = [];
   let hiddenIdReads = options.hiddenIdReads ?? 0;
 
@@ -112,6 +116,26 @@ const makeClient = (
       ? Effect.fail(new EC2.InvalidPermissionNotFound({}))
       : Effect.succeed({ Return: true });
   };
+
+  const updateDescription = (
+    direction: "ingress" | "egress",
+    input:
+      | EC2.UpdateSecurityGroupRuleDescriptionsIngressRequest
+      | EC2.UpdateSecurityGroupRuleDescriptionsEgressRequest,
+  ) =>
+    Effect.sync(() => {
+      calls.push(`update-description-${direction}`);
+      descriptionRequests.push(input);
+      for (const description of input.SecurityGroupRuleDescriptions ?? []) {
+        const rule = rules.find(
+          (candidate) =>
+            candidate.SecurityGroupRuleId ===
+            description.SecurityGroupRuleId,
+        );
+        if (rule) rule.Description = description.Description;
+      }
+      return { Return: true };
+    });
 
   const client = {
     describeSecurityGroupRules: (
@@ -139,10 +163,10 @@ const makeClient = (
       Effect.succeed([{ SecurityGroupRules: [...rules] }]),
     authorizeSecurityGroupIngress: authorize,
     authorizeSecurityGroupEgress: authorize,
-    modifySecurityGroupRules: () => {
-      calls.push("modify");
-      return Effect.succeed({ Return: true });
-    },
+    updateSecurityGroupRuleDescriptionsIngress: (input) =>
+      updateDescription("ingress", input),
+    updateSecurityGroupRuleDescriptionsEgress: (input) =>
+      updateDescription("egress", input),
     createTags: () => {
       calls.push("createTags");
       return Effect.succeed({});
@@ -155,7 +179,7 @@ const makeClient = (
     revokeSecurityGroupEgress: revoke,
   } satisfies SecurityGroupRuleClient;
 
-  return { client, calls, rules, visibility };
+  return { client, calls, rules, visibility, descriptionRequests };
 };
 
 const useProvider = <A, E>(
@@ -224,7 +248,7 @@ describe("AWS.EC2.SecurityGroupRule offline ownership", () => {
       Effect.gen(function* () {
         const error = yield* reconcile(provider).pipe(Effect.flip);
         expect(error).toBeInstanceOf(SecurityGroupRuleAdoptionUnsupported);
-        expect(fake.calls).not.toContain("modify");
+        expect(fake.calls).not.toContain("update-description-ingress");
         expect(fake.calls).not.toContain("createTags");
       }),
     );
@@ -252,7 +276,7 @@ describe("AWS.EC2.SecurityGroupRule offline ownership", () => {
         expect(readError.message).toContain("cannot be adopted");
         const error = yield* reconcile(provider).pipe(Effect.flip);
         expect(error).toBeInstanceOf(SecurityGroupRuleAdoptionUnsupported);
-        expect(fake.calls).not.toContain("modify");
+        expect(fake.calls).not.toContain("update-description-ingress");
         expect(fake.calls).not.toContain("createTags");
       }),
     );
@@ -265,7 +289,7 @@ describe("AWS.EC2.SecurityGroupRule offline ownership", () => {
       Effect.gen(function* () {
         const error = yield* reconcile(provider, outputFor()).pipe(Effect.flip);
         expect(error).toBeInstanceOf(SecurityGroupRuleIdentityDrift);
-        expect(fake.calls).not.toContain("modify");
+        expect(fake.calls).not.toContain("update-description-ingress");
       }),
     );
   });
@@ -289,6 +313,118 @@ describe("AWS.EC2.SecurityGroupRule offline ownership", () => {
         expect(error).toBeInstanceOf(SecurityGroupRuleIdentityDrift);
       }),
     );
+  });
+
+  it.effect("updates only an ingress rule description", () => {
+    const oldRule = ruleFor({ Description: "old description" });
+    const fake = makeClient([oldRule]);
+    return useProvider(fake.client, (provider) =>
+      Effect.gen(function* () {
+        const result = yield* reconcile(provider, outputFor(oldRule));
+        expect(result.description).toBe("database");
+        expect(fake.calls).toContain("update-description-ingress");
+        expect(fake.descriptionRequests).toEqual([
+          {
+            GroupId: "sg-test",
+            SecurityGroupRuleDescriptions: [
+              {
+                SecurityGroupRuleId: "sgr-test",
+                Description: "database",
+              },
+            ],
+            DryRun: false,
+          },
+        ]);
+        expect(fake.descriptionRequests[0]).not.toHaveProperty(
+          "SecurityGroupRules",
+        );
+      }),
+    );
+  });
+
+  it.effect("uses the dedicated egress description operation", () => {
+    const egressProps: SecurityGroupRuleProps = {
+      ...props,
+      type: "egress",
+    };
+    const oldRule = ruleFor({
+      IsEgress: true,
+      Description: "old description",
+    });
+    const fake = makeClient([oldRule]);
+    return useProvider(fake.client, (provider) =>
+      Effect.gen(function* () {
+        yield* provider.reconcile({
+          id: "Rule",
+          fqn: "Rule",
+          instanceId: "instance",
+          news: egressProps,
+          olds: egressProps,
+          output: { ...outputFor(oldRule), isEgress: true },
+          session,
+          bindings: [],
+        });
+        expect(fake.calls).toContain("update-description-egress");
+        expect(fake.calls).not.toContain("update-description-ingress");
+      }),
+    );
+  });
+
+  it.effect("matches AWS-canonicalized IPv4 and IPv6 CIDRs", () => {
+    const ipv4Fake = makeClient([ruleFor()]);
+    const ipv6Props: SecurityGroupRuleProps = {
+      ...props,
+      cidrIpv4: undefined,
+      cidrIpv6: "2001:0DB8:0000:0000:0001::/64",
+    };
+    const ipv6Rule = ruleFor({
+      CidrIpv4: undefined,
+      CidrIpv6: "2001:db8::/64",
+    });
+    const ipv6Fake = makeClient([ipv6Rule]);
+    return Effect.gen(function* () {
+      yield* useProvider(ipv4Fake.client, (provider) =>
+        Effect.gen(function* () {
+          expect(provider.diff).toBeDefined();
+          const news = { ...props, cidrIpv4: "10.0.1.42/16" };
+          const diff = yield* provider.diff!({
+            id: "Rule",
+            fqn: "Rule",
+            instanceId: "instance",
+            news,
+            olds: props,
+            output: outputFor(),
+            oldBindings: [],
+            newBindings: [],
+          });
+          expect(diff).toBeUndefined();
+          yield* provider.reconcile({
+            id: "Rule",
+            fqn: "Rule",
+            instanceId: "instance",
+            news,
+            olds: undefined,
+            output: undefined,
+            session,
+            bindings: [],
+          });
+        }),
+      );
+      yield* useProvider(ipv6Fake.client, (provider) =>
+        provider.reconcile({
+          id: "Rule",
+          fqn: "Rule",
+          instanceId: "instance",
+          news: ipv6Props,
+          olds: undefined,
+          output: undefined,
+          session,
+          bindings: [],
+        }),
+      );
+      expect(ipv4Fake.calls).not.toContain("authorize");
+      expect(ipv6Fake.calls).not.toContain("authorize");
+    });
   });
 
   it.effect("guards delete with live ownership and identity", () => {
@@ -328,6 +464,45 @@ describe("AWS.EC2.SecurityGroupRule offline ownership", () => {
           })
           .pipe(Effect.flip);
         expect(error).toBeInstanceOf(SecurityGroupRuleIdentityDrift);
+        expect(fake.calls).not.toContain("revoke");
+      }),
+    );
+  });
+
+  it.effect("uses listed ownership tags during nuke deletion", () => {
+    const fake = makeClient([ruleFor()]);
+    return useProvider(fake.client, (provider) =>
+      Effect.gen(function* () {
+        yield* provider.delete({
+          id: "sgr-test",
+          fqn: "sgr-test",
+          instanceId: "",
+          olds: props,
+          output: outputFor(),
+          session,
+          bindings: [],
+        });
+        expect(fake.calls).toContain("revoke");
+      }),
+    );
+  });
+
+  it.effect("fails closed when nuke output lacks ownership tags", () => {
+    const fake = makeClient([ruleFor()]);
+    return useProvider(fake.client, (provider) =>
+      Effect.gen(function* () {
+        const error = yield* provider
+          .delete({
+            id: "sgr-test",
+            fqn: "sgr-test",
+            instanceId: "",
+            olds: props,
+            output: { ...outputFor(), tags: {} },
+            session,
+            bindings: [],
+          })
+          .pipe(Effect.flip);
+        expect(error).toBeInstanceOf(SecurityGroupRuleForeign);
         expect(fake.calls).not.toContain("revoke");
       }),
     );

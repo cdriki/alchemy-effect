@@ -5,6 +5,7 @@ import {
   RouteIdentityCollision,
   RouteIdentityDrift,
   RouteInvalidResponse,
+  RouteInvalidVpcPeeringConnectionId,
   type RouteProps,
 } from "@/AWS/EC2/Route.ts";
 import {
@@ -13,7 +14,6 @@ import {
 } from "@/AWS/EC2/RouteTestSupport.ts";
 import * as Provider from "@/Provider.ts";
 import * as EC2 from "@distilled.cloud/aws/ec2";
-import { UnknownAwsError } from "@distilled.cloud/aws/Errors";
 import { describe, expect, it } from "alchemy-test";
 import * as Effect from "effect/Effect";
 
@@ -284,6 +284,87 @@ describe("AWS.EC2.Route offline ownership", () => {
           output: outputFor(oldProps),
         });
         expect(Unowned.is(read)).toBe(true);
+      }),
+    );
+  });
+
+  it.effect("matches AWS-canonicalized IPv4 and IPv6 destinations", () => {
+    const ipv4News: RouteProps = {
+      ...oldProps,
+      destinationCidrBlock: "10.0.1.42/16",
+    };
+    const ipv4Fake = makeClient(routeFor(oldProps));
+    const ipv6Stored: RouteProps = {
+      routeTableId: oldProps.routeTableId,
+      destinationIpv6CidrBlock: "2001:db8::/64",
+      gatewayId: oldProps.gatewayId,
+    };
+    const ipv6News: RouteProps = {
+      ...ipv6Stored,
+      destinationIpv6CidrBlock: "2001:0DB8:0000:0000:0001::/64",
+    };
+    const ipv6Fake = makeClient(routeFor(ipv6Stored));
+    return Effect.gen(function* () {
+      const ipv4 = yield* useProvider(ipv4Fake.client, (provider) =>
+        Effect.gen(function* () {
+          expect(provider.diff).toBeDefined();
+          const diff = yield* provider.diff!({
+            id: "Route",
+            fqn: "Route",
+            instanceId: "instance",
+            news: ipv4News,
+            olds: oldProps,
+            output: outputFor(oldProps),
+            oldBindings: [],
+            newBindings: [],
+          });
+          expect(diff).toBeUndefined();
+          return yield* reconcile(
+            provider,
+            ipv4News,
+            oldProps,
+            outputFor(oldProps),
+          );
+        }),
+      );
+      const ipv6 = yield* useProvider(ipv6Fake.client, (provider) =>
+        reconcile(
+          provider,
+          ipv6News,
+          ipv6Stored,
+          outputFor(ipv6Stored),
+        ),
+      );
+      expect(ipv4.destinationCidrBlock).toBe("10.0.0.0/16");
+      expect(ipv6.destinationIpv6CidrBlock).toBe("2001:db8::/64");
+      expect(ipv4Fake.calls).not.toContain("create");
+      expect(ipv6Fake.calls).not.toContain("create");
+    });
+  });
+
+  it.effect("accepts string peering IDs and validates them at runtime", () => {
+    const malformed: RouteProps = {
+      routeTableId: oldProps.routeTableId,
+      destinationCidrBlock: "10.1.0.0/16",
+      vpcPeeringConnectionId: "not-a-peering-id",
+    };
+    const fake = makeClient();
+    return useProvider(fake.client, (provider) =>
+      Effect.gen(function* () {
+        const error = yield* reconcile(
+          provider,
+          malformed,
+          undefined,
+          undefined,
+        ).pipe(Effect.flip);
+        expect(error).toBeInstanceOf(RouteInvalidVpcPeeringConnectionId);
+        expect(
+          (error as RouteInvalidVpcPeeringConnectionId)
+            .vpcPeeringConnectionId,
+        ).toBe(
+          "not-a-peering-id",
+        );
+        expect(fake.calls).not.toContain("create");
       }),
     );
   });

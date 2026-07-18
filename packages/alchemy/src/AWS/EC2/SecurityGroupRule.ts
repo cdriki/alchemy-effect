@@ -20,6 +20,7 @@ import {
   hasTags,
 } from "../../Tags.ts";
 import type { SecurityGroupId } from "./SecurityGroup.ts";
+import { cidrEquals } from "./Cidr.ts";
 
 export type SecurityGroupRuleId<ID extends string = string> = `sgr-${ID}`;
 export const SecurityGroupRuleId = <ID extends string>(
@@ -356,11 +357,18 @@ export interface SecurityGroupRuleClient<R = never> {
     ec2.AuthorizeSecurityGroupEgressError,
     R
   >;
-  modifySecurityGroupRules(
-    input: ec2.ModifySecurityGroupRulesRequest,
+  updateSecurityGroupRuleDescriptionsIngress(
+    input: ec2.UpdateSecurityGroupRuleDescriptionsIngressRequest,
   ): Effect.Effect<
-    ec2.ModifySecurityGroupRulesResult,
-    ec2.ModifySecurityGroupRulesError,
+    ec2.UpdateSecurityGroupRuleDescriptionsIngressResult,
+    ec2.UpdateSecurityGroupRuleDescriptionsIngressError,
+    R
+  >;
+  updateSecurityGroupRuleDescriptionsEgress(
+    input: ec2.UpdateSecurityGroupRuleDescriptionsEgressRequest,
+  ): Effect.Effect<
+    ec2.UpdateSecurityGroupRuleDescriptionsEgressResult,
+    ec2.UpdateSecurityGroupRuleDescriptionsEgressError,
     R
   >;
   createTags(
@@ -396,7 +404,10 @@ const defaultSecurityGroupRuleClient: SecurityGroupRuleClient<
     ),
   authorizeSecurityGroupIngress: ec2.authorizeSecurityGroupIngress,
   authorizeSecurityGroupEgress: ec2.authorizeSecurityGroupEgress,
-  modifySecurityGroupRules: ec2.modifySecurityGroupRules,
+  updateSecurityGroupRuleDescriptionsIngress:
+    ec2.updateSecurityGroupRuleDescriptionsIngress,
+  updateSecurityGroupRuleDescriptionsEgress:
+    ec2.updateSecurityGroupRuleDescriptionsEgress,
   createTags: ec2.createTags,
   deleteTags: ec2.deleteTags,
   revokeSecurityGroupIngress: ec2.revokeSecurityGroupIngress,
@@ -561,8 +572,8 @@ const makeSecurityGroupRuleProvider = <R>(
             news.ipProtocol !== olds.ipProtocol ||
             news.fromPort !== olds.fromPort ||
             news.toPort !== olds.toPort ||
-            news.cidrIpv4 !== olds.cidrIpv4 ||
-            news.cidrIpv6 !== olds.cidrIpv6 ||
+            !cidrEquals(news.cidrIpv4, olds.cidrIpv4) ||
+            !cidrEquals(news.cidrIpv6, olds.cidrIpv6) ||
             news.referencedGroupId !== olds.referencedGroupId ||
             news.prefixListId !== olds.prefixListId
           ) {
@@ -712,27 +723,22 @@ const makeSecurityGroupRuleProvider = <R>(
             return yield* adoptionUnsupported(ruleId);
           }
 
-          // Sync description — modifySecurityGroupRules patches the
-          // mutable description in place when it drifts.
+          // Sync only the mutable description. ModifySecurityGroupRules also
+          // replaces the traffic fields, which risks overwriting live policy.
           if ((observed.Description ?? undefined) !== news.description) {
-            yield* client.modifySecurityGroupRules({
+            const request = {
               GroupId: news.groupId,
-              SecurityGroupRules: [
+              SecurityGroupRuleDescriptions: [
                 {
                   SecurityGroupRuleId: ruleId,
-                  SecurityGroupRule: {
-                    IpProtocol: news.ipProtocol,
-                    FromPort: news.fromPort,
-                    ToPort: news.toPort,
-                    CidrIpv4: news.cidrIpv4,
-                    CidrIpv6: news.cidrIpv6,
-                    ReferencedGroupId: news.referencedGroupId,
-                    PrefixListId: news.prefixListId,
-                    Description: news.description,
-                  },
+                  Description: news.description,
                 },
               ],
-            });
+              DryRun: false,
+            };
+            yield* (news.type === "ingress"
+              ? client.updateSecurityGroupRuleDescriptionsIngress(request)
+              : client.updateSecurityGroupRuleDescriptionsEgress(request));
           }
 
           // Sync tags — observed cloud tags vs desired.
@@ -765,7 +771,7 @@ const makeSecurityGroupRuleProvider = <R>(
           return yield* toAttrs(final);
         }),
 
-        delete: Effect.fn(function* ({ id, output, session }) {
+        delete: Effect.fn(function* ({ id, instanceId, output, session }) {
           const ruleId = output.securityGroupRuleId;
           const groupId = output.groupId;
           const isEgress = output.isEgress;
@@ -779,12 +785,17 @@ const makeSecurityGroupRuleProvider = <R>(
               securityGroupRuleId: ruleId,
             });
           }
-          const expectedOwnership = yield* createInternalTags(id);
-          if (
-            (output.tags !== undefined &&
-              !hasRecordTags(expectedOwnership, output.tags)) ||
-            !hasTags(expectedOwnership, ownedTags(observed.Tags))
-          ) {
+          const expectedOwnership =
+            instanceId === ""
+              ? listedOwnershipTags(output.tags)
+              : yield* createInternalTags(id);
+          const owned =
+            expectedOwnership !== undefined &&
+            (instanceId === "" ||
+              output.tags === undefined ||
+              hasRecordTags(expectedOwnership, output.tags)) &&
+            hasTags(expectedOwnership, ownedTags(observed.Tags));
+          if (!owned) {
             return yield* new SecurityGroupRuleForeign({
               securityGroupRuleId: ruleId,
             });
@@ -852,8 +863,8 @@ const ruleMatchesProps = (
   rule.IpProtocol === props.ipProtocol &&
   rule.FromPort === props.fromPort &&
   rule.ToPort === props.toPort &&
-  rule.CidrIpv4 === props.cidrIpv4 &&
-  rule.CidrIpv6 === props.cidrIpv6 &&
+  cidrEquals(rule.CidrIpv4, props.cidrIpv4) &&
+  cidrEquals(rule.CidrIpv6, props.cidrIpv6) &&
   rule.ReferencedGroupInfo?.GroupId === props.referencedGroupId &&
   rule.PrefixListId === props.prefixListId;
 
@@ -866,8 +877,8 @@ const ruleMatchesAttributes = (
   rule.IpProtocol === attrs.ipProtocol &&
   rule.FromPort === attrs.fromPort &&
   rule.ToPort === attrs.toPort &&
-  rule.CidrIpv4 === attrs.cidrIpv4 &&
-  rule.CidrIpv6 === attrs.cidrIpv6 &&
+  cidrEquals(rule.CidrIpv4, attrs.cidrIpv4) &&
+  cidrEquals(rule.CidrIpv6, attrs.cidrIpv6) &&
   rule.ReferencedGroupInfo?.GroupId === attrs.referencedGroupId &&
   rule.PrefixListId === attrs.prefixListId;
 
@@ -897,6 +908,22 @@ const hasRecordTags = (
   actual: Record<string, string>,
 ): boolean =>
   Object.entries(expected).every(([key, value]) => actual[key] === value);
+
+const listedOwnershipTags = (
+  tags: Record<string, string> | undefined,
+): Record<string, string> | undefined => {
+  const ownership = tags
+    ? {
+        "alchemy::stack": tags["alchemy::stack"],
+        "alchemy::stage": tags["alchemy::stage"],
+        "alchemy::id": tags["alchemy::id"],
+      }
+    : undefined;
+  return ownership &&
+    Object.values(ownership).every((value) => value !== undefined)
+    ? (ownership as Record<string, string>)
+    : undefined;
+};
 
 const adoptionUnsupported = (securityGroupRuleId: string) =>
   new SecurityGroupRuleAdoptionUnsupported({

@@ -484,7 +484,7 @@ describe("FQN separator in logical ID", () => {
 
         // provider.delete ran exactly once, AND the state row was removed
         // (the pre-fix bug deleted the cloud resource but missed the row).
-        expect(deleted).toHaveLength(1);
+        expect(deleted).toEqual([fqn]);
         expect(yield* getState(fqn)).toBeUndefined();
         expect(yield* listState()).toEqual([]);
       }),
@@ -608,6 +608,73 @@ describe("deleteFirst replacements", () => {
         expect(state?.status).toEqual("created");
         expect((state as { old?: unknown }).old).toBeUndefined();
         expect(yield* listState()).toHaveLength(1);
+      }),
+  );
+
+  test.provider(
+    "persists deleting intent before deleting the old generation",
+    (stack) =>
+      Effect.gen(function* () {
+        yield* DeleteFirstResource("R", { replaceString: "v1" }).pipe(
+          stack.deploy,
+        );
+
+        let statusDuringDelete: string | undefined;
+        yield* DeleteFirstResource("R", { replaceString: "v2" }).pipe(
+          stack.deploy,
+          hook({
+            delete: () =>
+              Effect.gen(function* () {
+                const state = yield* getState<ReplacingResourceState>("R");
+                statusDuringDelete = state?.old.status;
+              }),
+          }),
+        );
+
+        expect(statusDuringDelete).toBe("deleting");
+      }),
+  );
+
+  test.provider(
+    "revalidates ownership immediately before delete",
+    (stack) =>
+      Effect.gen(function* () {
+        yield* DeleteFirstResource("R", { replaceString: "v1" }).pipe(
+          stack.deploy,
+        );
+
+        let reads = 0;
+        let deleted = false;
+        const exit = yield* DeleteFirstResource("R", {
+          replaceString: "v2",
+        }).pipe(
+          stack.deploy,
+          hook({
+            read: () =>
+              Effect.sync(() => ++reads).pipe(
+                Effect.map((read) =>
+                  read === 1
+                    ? undefined
+                    : Unowned({
+                        name: "R",
+                        string: "R",
+                        replaceString: "v1",
+                      }),
+                ),
+              ),
+            delete: () =>
+              Effect.sync(() => {
+                deleted = true;
+              }),
+          }),
+          Effect.exit,
+        );
+
+        expect(Exit.isFailure(exit)).toBe(true);
+        expect(reads).toBe(2);
+        expect(deleted).toBe(false);
+        const state = yield* getState<ReplacingResourceState>("R");
+        expect(state?.old.status).toBe("deleting");
       }),
   );
 
@@ -2695,6 +2762,83 @@ describe("retain removal policy on replace", () => {
 });
 
 describe("from deleting state", () => {
+  test.provider(
+    "revalidates ownership again immediately before delete",
+    (stack) =>
+      Effect.gen(function* () {
+        yield* TestResource("A", { string: "owned" }).pipe(stack.deploy);
+        yield* stack.destroy().pipe(
+          hook({ delete: () => Effect.fail(new ResourceFailure()) }),
+        );
+
+        let reads = 0;
+        let deleted = false;
+        const exit = yield* stack.destroy().pipe(
+          hook({
+            read: () =>
+              Effect.sync(() => ++reads).pipe(
+                Effect.map((read) =>
+                  read === 1
+                    ? { string: "owned" }
+                    : Unowned({ string: "foreign" }),
+                ),
+              ),
+            delete: () =>
+              Effect.sync(() => {
+                deleted = true;
+              }),
+          }),
+          Effect.exit,
+        );
+
+        expect(Exit.isFailure(exit)).toBe(true);
+        expect(reads).toBe(2);
+        expect(deleted).toBe(false);
+        expect((yield* getState("A"))?.status).toBe("deleting");
+      }),
+  );
+
+  test.provider(
+    "fails closed when interrupted deletion provider has no read",
+    (stack) =>
+      Effect.gen(function* () {
+        const state = yield* yield* State;
+        const stk = yield* Stack;
+        yield* state.set({
+          stack: stk.name,
+          stage: stk.stage,
+          fqn: "Q",
+          value: {
+            kind: "resource",
+            status: "deleting",
+            resourceType: "Test.Queue",
+            namespace: undefined,
+            fqn: "Q",
+            logicalId: "Q",
+            instanceId: "q-instance",
+            providerVersion: 0,
+            downstream: [],
+            bindings: [],
+            props: { name: "q" },
+            attr: { name: "q", queueUrl: "https://test.queue.com/q" },
+          },
+        });
+
+        const exit = yield* stack.destroy().pipe(Effect.exit);
+        expect(Exit.isFailure(exit)).toBe(true);
+        if (Exit.isFailure(exit)) {
+          const error = Cause.findErrorOption(exit.cause);
+          expect(Option.isSome(error)).toBe(true);
+          if (Option.isSome(error)) {
+            expect(error.value).toBeInstanceOf(
+              Provider.ReadIdentityUnavailable,
+            );
+          }
+        }
+        expect((yield* getState("Q"))?.status).toBe("deleting");
+      }),
+  );
+
   test.provider(
     "create when props unchanged or have updatable changes",
     (stack) =>
