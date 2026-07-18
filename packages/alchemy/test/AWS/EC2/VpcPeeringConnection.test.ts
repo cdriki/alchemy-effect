@@ -807,6 +807,56 @@ describe("AWS.EC2.VpcPeeringConnection", () => {
     });
   }
 
+  it.effect("revalidates ownership before peering state mutations", () => {
+    const existing = makeConnection({ Tags: internalTags() });
+    const clients = makeClients([existing]);
+    const drifting: VpcPeeringConnectionClientResolver = (identity) =>
+      clients.resolve(identity).pipe(
+        Effect.map((client) => ({
+          ...client,
+          createTags: (input) =>
+            Effect.gen(function* () {
+              const result = yield* client.createTags(input);
+              existing.Tags = [
+                { Key: "alchemy::stack", Value: "other-stack" },
+                { Key: "alchemy::stage", Value: "production" },
+                { Key: "alchemy::id", Value: "OtherPeer" },
+              ];
+              return result;
+            }),
+        })),
+      );
+    return useProvider(drifting, (provider) =>
+      Effect.gen(function* () {
+        const error = yield* provider
+          .reconcile({
+            id: "MigrationPeer",
+            fqn: "MigrationPeer",
+            instanceId: "instance",
+            news: {
+              ...props,
+              autoAccept: true,
+              requesterOptions: {
+                allowDnsResolutionFromRemoteVpc: true,
+              },
+            },
+            olds: props,
+            output: outputFor(existing),
+            session,
+            bindings: [],
+          })
+          .pipe(Effect.flip);
+
+        expect(error).toBeInstanceOf(VpcPeeringConnectionForeign);
+        expect(
+          clients.calls.filter((call) =>
+            ["accept", "modifyOptions"].includes(call.operation),
+          ),
+        ).toEqual([]);
+      }),
+    );
+  });
+
   it.effect("reports stale output with different identity as drifted", () => {
     const stale = makeConnection({
       RequesterVpcInfo: {
@@ -1393,6 +1443,55 @@ describe("AWS.EC2.VpcPeeringConnection", () => {
       );
     },
   );
+
+  it.effect("nuke validates ownership from listed peering tags", () => {
+    const owned = makeConnection({
+      Status: { Code: "active" },
+      Tags: internalTags("ListedPeer"),
+    });
+    const clients = makeClients([owned]);
+    return Effect.gen(function* () {
+      const provider = yield* Provider.findProvider(VpcPeeringConnection);
+      const [listed] = yield* provider.list();
+      const invalid = yield* provider
+        .delete({
+          id: listed.vpcPeeringConnectionId,
+          fqn: listed.vpcPeeringConnectionId,
+          instanceId: "",
+          olds: props,
+          output: { ...listed, tags: {} },
+          session,
+          bindings: [],
+        })
+        .pipe(Effect.flip);
+      expect(invalid).toBeInstanceOf(VpcPeeringConnectionForeign);
+      expect(clients.calls.some((call) => call.operation === "delete")).toBe(
+        false,
+      );
+
+      yield* provider.delete({
+        id: listed.vpcPeeringConnectionId,
+        fqn: listed.vpcPeeringConnectionId,
+        instanceId: "",
+        olds: props,
+        output: listed,
+        session,
+        bindings: [],
+      });
+      expect(
+        clients.calls.filter((call) => call.operation === "delete"),
+      ).toHaveLength(1);
+    }).pipe(
+      Effect.provide(
+        VpcPeeringConnectionProviderWithClients({
+          client: clients.resolve,
+          listScopes: [requester],
+        }),
+      ),
+      Effect.provideService(Stack, stack),
+      Effect.provideService(Stage, "test"),
+    );
+  });
 
   it.effect(
     "refuses deletion when cached identity points to another peer",

@@ -12,6 +12,7 @@ import {
   createTagsList,
   diffTags,
   hasAlchemyTags,
+  hasTags,
 } from "../../Tags.ts";
 import type { AccountID } from "../Environment.ts";
 import type { Providers } from "../Providers.ts";
@@ -457,17 +458,11 @@ export const ListenerProvider = (client: ListenerClient = elbv2) =>
         loadBalancerArn,
         port: news.port,
       });
-      if (listener && listener.ListenerArn !== output?.listenerArn) {
+      const adoption = output?.listenerArn !== undefined && olds === undefined;
+      if (listener && !adoption) {
         const tags = yield* readListenerTags(client, listener.ListenerArn);
         if (!(yield* hasAlchemyTags(id, tags))) {
-          return yield* Effect.fail(
-            new OwnedBySomeoneElse({
-              message: `ELBv2 listener ${listener.ListenerArn} is not owned by this stack`,
-              resourceType: Listener.Type,
-              logicalId: id,
-              physicalName: listener.ListenerArn,
-            }),
-          );
+          return yield* listenerOwnershipError(id, listener.ListenerArn);
         }
       }
 
@@ -501,14 +496,7 @@ export const ListenerProvider = (client: ListenerClient = elbv2) =>
                     found.ListenerArn,
                   );
                   if (!(yield* hasAlchemyTags(id, tags))) {
-                    return yield* Effect.fail(
-                      new OwnedBySomeoneElse({
-                        message: `ELBv2 listener ${found.ListenerArn} is not owned by this stack`,
-                        resourceType: Listener.Type,
-                        logicalId: id,
-                        physicalName: found.ListenerArn,
-                      }),
-                    );
+                    return yield* listenerOwnershipError(id, found.ListenerArn);
                   }
                 }
                 return found;
@@ -613,6 +601,9 @@ export const ListenerProvider = (client: ListenerClient = elbv2) =>
 
       // Sync tags against observed cloud state so adoption and drift converge.
       const observedTags = yield* readListenerTags(client, listenerArn);
+      if (!adoption && !(yield* hasAlchemyTags(id, observedTags))) {
+        return yield* listenerOwnershipError(id, listenerArn);
+      }
       const { removed, upsert } = diffTags(observedTags, desiredTags);
       if (upsert.length > 0) {
         yield* client.addTags({ ResourceArns: [listenerArn], Tags: upsert });
@@ -627,12 +618,58 @@ export const ListenerProvider = (client: ListenerClient = elbv2) =>
       yield* session.note(listenerArn);
       return toListenerAttrs(listener, finalAttributes, desiredTags);
     }),
-    delete: Effect.fn(function* ({ output }) {
+    delete: Effect.fn(function* ({ id, instanceId, output }) {
+      const listener = yield* findListener(client, {
+        listenerArn: output.listenerArn,
+      }).pipe(
+        Effect.catchTag("LoadBalancerNotFoundException", () =>
+          Effect.succeed(undefined),
+        ),
+      );
+      if (!listener) return;
+      const liveTags = yield* readListenerTags(client, output.listenerArn).pipe(
+        Effect.catchTag(
+          ["ListenerNotFoundException", "LoadBalancerNotFoundException"],
+          () => Effect.succeed(undefined),
+        ),
+      );
+      if (liveTags === undefined) return;
+      const expectedOwnership =
+        instanceId === ""
+          ? ownershipTags(output.tags)
+          : yield* createInternalTags(id);
+      if (
+        expectedOwnership === undefined ||
+        !hasTags(expectedOwnership, liveTags)
+      ) {
+        return yield* listenerOwnershipError(id, output.listenerArn);
+      }
       yield* client
         .deleteListener({ ListenerArn: output.listenerArn })
         .pipe(Effect.catchTag("ListenerNotFoundException", () => Effect.void));
     }),
   });
+
+const listenerOwnershipError = (id: string, listenerArn: string) =>
+  new OwnedBySomeoneElse({
+    message: `ELBv2 listener ${listenerArn} is not owned by this stack`,
+    resourceType: Listener.Type,
+    logicalId: id,
+    physicalName: listenerArn,
+  });
+
+const ownershipTags = (tags: Record<string, string>) => {
+  const stack = tags["alchemy::stack"];
+  const stage = tags["alchemy::stage"];
+  const id = tags["alchemy::id"];
+  return stack === undefined || stage === undefined || id === undefined
+    ? undefined
+    : {
+        "alchemy::stack": stack,
+        "alchemy::stage": stage,
+        "alchemy::id": id,
+      };
+};
 
 const findListener = Effect.fn(function* (
   client: ListenerClient,

@@ -1,7 +1,10 @@
 export * from "./common.ts";
 export {
+  InvalidListenerResponse,
   Listener,
   ListenerProvider,
+  type ListenerArn,
+  type ListenerClient,
   type ListenerProps,
   type ListenerResponseHeaders,
 } from "./Listener.ts";

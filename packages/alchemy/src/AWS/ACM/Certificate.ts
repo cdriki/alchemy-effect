@@ -10,7 +10,7 @@ import * as Effect from "effect/Effect";
 import * as Schedule from "effect/Schedule";
 import * as Stream from "effect/Stream";
 import { deepEqual, isResolved } from "../../Diff.ts";
-import { Unowned } from "../../AdoptPolicy.ts";
+import { OwnedBySomeoneElse, Unowned } from "../../AdoptPolicy.ts";
 import * as Provider from "../../Provider.ts";
 import { Resource } from "../../Resource.ts";
 import {
@@ -18,6 +18,7 @@ import {
   createTagsList,
   diffTags,
   hasAlchemyTags,
+  hasTags,
 } from "../../Tags.ts";
 import type { Providers } from "../Providers.ts";
 import { AWSEnvironment } from "../Environment.ts";
@@ -576,60 +577,92 @@ export const CertificateProvider = (
         );
       });
 
+      const ownershipError = (id: string, certificateArn: string) =>
+        new OwnedBySomeoneElse({
+          message: `ACM certificate ${certificateArn} is not owned by this stack`,
+          resourceType: Certificate.Type,
+          logicalId: id,
+          physicalName: certificateArn,
+        });
+
+      const requireCertificateOwnership = Effect.fn(function* (
+        id: string,
+        certificateArn: string,
+        tags: Record<string, string>,
+      ) {
+        if (!(yield* hasAlchemyTags(id, tags))) {
+          return yield* ownershipError(id, certificateArn);
+        }
+      });
+
       return {
         stables: ["certificateArn", "region"],
         list: () =>
           Effect.gen(function* () {
-            const region = yield* currentRegion;
-            // Enumerate every certificate in the ambient region, then hydrate
-            // each to the full Attributes shape via describe + list tags.
-            const summaries = yield* withAcmRegion(
-              client.listCertificates
-                .pages({ Includes: { keyTypes: allKeyAlgorithms } })
-                .pipe(
-                  Stream.runCollect,
-                  Effect.map((chunk) =>
-                    Array.from(chunk).flatMap(
-                      (page) => page.CertificateSummaryList ?? [],
-                    ),
-                  ),
-                ),
-              region,
+            const regions = candidateCertificateRegions(
+              yield* currentRegion,
+              undefined,
+              undefined,
             );
             const rows = yield* Effect.forEach(
-              summaries,
-              (summary) =>
+              regions,
+              (region) =>
                 Effect.gen(function* () {
-                  if (!summary.CertificateArn) {
-                    return undefined;
-                  }
-                  const detail = yield* describeCertificate(
-                    summary.CertificateArn,
+                  const summaries = yield* withAcmRegion(
+                    client.listCertificates
+                      .pages({ Includes: { keyTypes: allKeyAlgorithms } })
+                      .pipe(
+                        Stream.runCollect,
+                        Effect.map((chunk) =>
+                          Array.from(chunk).flatMap(
+                            (page) => page.CertificateSummaryList ?? [],
+                          ),
+                        ),
+                      ),
                     region,
                   );
-                  if (!detail?.CertificateArn) {
-                    return undefined;
-                  }
-                  const tags = yield* listCertificateTags(
-                    detail.CertificateArn,
-                    region,
-                  );
-                  return toAttrs(
-                    {
-                      domainName: detail.DomainName ?? "",
-                      validationMethod:
-                        detail.DomainValidationOptions?.[0]?.ValidationMethod,
-                    },
-                    detail,
-                    tags,
-                    region,
+                  return yield* Effect.forEach(
+                    summaries,
+                    (summary) =>
+                      Effect.gen(function* () {
+                        if (!summary.CertificateArn) return undefined;
+                        const detail = yield* describeCertificate(
+                          summary.CertificateArn,
+                          region,
+                        );
+                        if (!detail?.CertificateArn) return undefined;
+                        const tags = yield* listCertificateTags(
+                          detail.CertificateArn,
+                          region,
+                        );
+                        return toAttrs(
+                          {
+                            domainName: detail.DomainName ?? "",
+                            validationMethod:
+                              detail.DomainValidationOptions?.[0]
+                                ?.ValidationMethod,
+                          },
+                          detail,
+                          tags,
+                          region,
+                        );
+                      }),
+                    { concurrency: 10 },
                   );
                 }),
-              { concurrency: 10 },
+              { concurrency: regions.length },
             );
-            return rows.filter(
-              (row): row is ReturnType<typeof toAttrs> => row !== undefined,
-            );
+            return [
+              ...new Map(
+                rows
+                  .flat()
+                  .filter(
+                    (row): row is ReturnType<typeof toAttrs> =>
+                      row !== undefined,
+                  )
+                  .map((row) => [row.certificateArn, row]),
+              ).values(),
+            ];
           }),
         diff: Effect.fn(function* ({ olds, news: _news, output }) {
           if (!isResolved(_news)) return undefined;
@@ -640,7 +673,9 @@ export const CertificateProvider = (
             regionFromArn(output?.certificateArn) ??
             olds.region ??
             ambientRegion;
-          const newRegion = news.region ?? ambientRegion;
+          const newRegion =
+            news.region ??
+            (olds.region === undefined ? oldRegion : ambientRegion);
           if (
             oldRegion !== newRegion ||
             olds.domainName !== news.domainName ||
@@ -696,12 +731,16 @@ export const CertificateProvider = (
           id,
           instanceId,
           news,
+          olds,
           output,
           session,
         }) {
-          const region = yield* resolveCertificateRegion(news, output);
+          const ambientRegion = yield* currentRegion;
+          let region = yield* resolveCertificateRegion(news, output);
           const internalTags = yield* createInternalTags(id);
           const desiredTags = { ...news.tags, ...internalTags };
+          const adoption =
+            output?.certificateArn !== undefined && olds === undefined;
 
           // Observe — find the live certificate. Domain + SAN combo plus
           // alchemy-owned tags identify a certificate uniquely; if we have
@@ -709,18 +748,37 @@ export const CertificateProvider = (
           // can't be renamed, and most fields trigger replace via diff,
           // so the only real ensure path is "request if no managed
           // certificate exists".
+          let createdByAlchemy = false;
           let certificate = output?.certificateArn
             ? yield* describeCertificate(output.certificateArn, region)
             : undefined;
+          if (certificate?.CertificateArn && !adoption) {
+            yield* requireCertificateOwnership(
+              id,
+              certificate.CertificateArn,
+              yield* listCertificateTags(certificate.CertificateArn, region),
+            );
+          }
           if (!certificate?.CertificateArn) {
-            const found = yield* findCertificate(id, news, region);
-            certificate = found?.owned ? found.detail : undefined;
+            for (const candidateRegion of candidateCertificateRegions(
+              ambientRegion,
+              news,
+              output,
+            )) {
+              const found = yield* findCertificate(id, news, candidateRegion);
+              if (found?.owned) {
+                certificate = found.detail;
+                region = candidateRegion;
+                break;
+              }
+            }
           }
 
           // Ensure — request a new certificate if none exists. The
           // `IdempotencyToken` (derived from `instanceId`) makes the
           // request safe to retry.
           if (!certificate?.CertificateArn) {
+            createdByAlchemy = true;
             certificate = yield* withAcmRegion(
               client
                 .requestCertificate({
@@ -782,6 +840,13 @@ export const CertificateProvider = (
               validations.every((option) => option.ResourceRecord !== undefined)
                 ? certificate
                 : yield* waitForValidationRecords(certificateArn, region);
+            if (!adoption && !createdByAlchemy) {
+              yield* requireCertificateOwnership(
+                id,
+                certificateArn,
+                yield* listCertificateTags(certificateArn, region),
+              );
+            }
             yield* ensureValidationRecords(news.hostedZoneId!, withRecords);
             certificate =
               certificate.Status === "ISSUED"
@@ -795,6 +860,13 @@ export const CertificateProvider = (
             certificateArn,
             region,
           );
+          if (!adoption && !createdByAlchemy) {
+            yield* requireCertificateOwnership(
+              id,
+              certificateArn,
+              observedTags,
+            );
+          }
           const { removed, upsert } = diffTags(observedTags, desiredTags);
 
           if (upsert.length > 0) {
@@ -820,8 +892,36 @@ export const CertificateProvider = (
           const finalTags = yield* listCertificateTags(certificateArn, region);
           return toAttrs(news, certificate, finalTags, region);
         }),
-        delete: Effect.fn(function* ({ olds, output }) {
+        delete: Effect.fn(function* ({ id, instanceId, olds, output }) {
           const region = yield* resolveCertificateRegion(olds, output);
+          const certificate = yield* describeCertificate(
+            output.certificateArn,
+            region,
+          );
+          if (!certificate?.CertificateArn) return;
+          const liveTags = yield* withAcmRegion(
+            client
+              .listTagsForCertificate({
+                CertificateArn: output.certificateArn,
+              })
+              .pipe(
+                Effect.map((response) => toTagRecord(response.Tags)),
+                Effect.catchTag("ResourceNotFoundException", () =>
+                  Effect.succeed(undefined),
+                ),
+              ),
+            region,
+          );
+          if (liveTags === undefined) return;
+          const listedOwnership = ownershipTags(output.tags);
+          const expectedOwnership =
+            instanceId === "" ? listedOwnership : yield* createInternalTags(id);
+          if (
+            expectedOwnership === undefined ||
+            !hasTags(expectedOwnership, liveTags)
+          ) {
+            return yield* ownershipError(id, output.certificateArn);
+          }
           yield* withAcmRegion(
             client
               .deleteCertificate({
@@ -911,6 +1011,33 @@ const resolveCertificateRegion = Effect.fn(function* (
     (yield* currentRegion)
   );
 });
+
+const candidateCertificateRegions = (
+  ambientRegion: RegionName,
+  props: CertificateProps | undefined,
+  output: Certificate["Attributes"] | undefined,
+): RegionName[] =>
+  props?.region !== undefined || output?.certificateArn !== undefined
+    ? [
+        output?.region ??
+          regionFromArn(output?.certificateArn) ??
+          props?.region ??
+          ambientRegion,
+      ]
+    : [...new Set<RegionName>([ambientRegion, "us-east-1"] as RegionName[])];
+
+const ownershipTags = (tags: Record<string, string>) => {
+  const stack = tags["alchemy::stack"];
+  const stage = tags["alchemy::stage"];
+  const id = tags["alchemy::id"];
+  return stack === undefined || stage === undefined || id === undefined
+    ? undefined
+    : {
+        "alchemy::stack": stack,
+        "alchemy::stage": stage,
+        "alchemy::id": id,
+      };
+};
 
 const normalizeHostedZoneId = (hostedZoneId: string) =>
   hostedZoneId.replace(/^\/hostedzone\//, "");

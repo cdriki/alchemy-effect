@@ -663,6 +663,11 @@ const makeVpcPeeringConnectionProvider = <ClientR, ScopeR>(options: {
 
           observed =
             (yield* describeById(requesterClient, connectionId)) ?? observed;
+          if (!hasTags(internalTags, ownedTags(observed.Tags))) {
+            return yield* new VpcPeeringConnectionForeign({
+              vpcPeeringConnectionId: connectionId,
+            });
+          }
           if (news.autoAccept) {
             observed = yield* observeUntil(
               requesterClient,
@@ -671,6 +676,11 @@ const makeVpcPeeringConnectionProvider = <ClientR, ScopeR>(options: {
                 status === "pending-acceptance" || status === "active",
               "waiting for acceptance",
             );
+            if (!hasTags(internalTags, ownedTags(observed.Tags))) {
+              return yield* new VpcPeeringConnectionForeign({
+                vpcPeeringConnectionId: connectionId,
+              });
+            }
           }
           if (
             news.autoAccept &&
@@ -690,6 +700,11 @@ const makeVpcPeeringConnectionProvider = <ClientR, ScopeR>(options: {
               (status) => status === "active",
               "waiting for activation",
             );
+            if (!hasTags(internalTags, ownedTags(observed.Tags))) {
+              return yield* new VpcPeeringConnectionForeign({
+                vpcPeeringConnectionId: connectionId,
+              });
+            }
           }
 
           if (observed.Status?.Code === "active") {
@@ -732,7 +747,7 @@ const makeVpcPeeringConnectionProvider = <ClientR, ScopeR>(options: {
           }
           return yield* toAttributes(final, undefined, endpointRegions(news));
         }),
-        delete: Effect.fn(function* ({ id, output, session }) {
+        delete: Effect.fn(function* ({ id, instanceId, output, session }) {
           const requesterClient = yield* resolveClient(output.requester);
           const observed = yield* describeById(
             requesterClient,
@@ -752,8 +767,11 @@ const makeVpcPeeringConnectionProvider = <ClientR, ScopeR>(options: {
               vpcPeeringConnectionId: output.vpcPeeringConnectionId,
             });
           }
-          const expectedOwnership = yield* createInternalTags(id);
+          const listedOwnership = ownershipTags(output.tags);
+          const expectedOwnership =
+            instanceId === "" ? listedOwnership : yield* createInternalTags(id);
           if (
+            expectedOwnership === undefined ||
             !hasRecordTags(expectedOwnership, output.tags) ||
             !hasTags(expectedOwnership, ownedTags(observed.Tags))
           ) {
@@ -984,6 +1002,19 @@ const hasRecordTags = (
   actual: Record<string, string>,
 ): boolean =>
   Object.entries(expected).every(([key, value]) => actual[key] === value);
+
+const ownershipTags = (tags: Record<string, string>) => {
+  const stack = tags["alchemy::stack"];
+  const stage = tags["alchemy::stage"];
+  const id = tags["alchemy::id"];
+  return stack === undefined || stage === undefined || id === undefined
+    ? undefined
+    : {
+        "alchemy::stack": stack,
+        "alchemy::stage": stage,
+        "alchemy::id": id,
+      };
+};
 
 const adoptionUnsupported = (vpcPeeringConnectionId: string) =>
   new VpcPeeringConnectionAdoptionUnsupported({

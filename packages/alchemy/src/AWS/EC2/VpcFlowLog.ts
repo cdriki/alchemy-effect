@@ -795,6 +795,7 @@ export const VpcFlowLogProvider = <Requirements = LiveRequirements>(
           id,
           instanceId,
           news,
+          olds,
           output,
           session,
         }) {
@@ -811,6 +812,11 @@ export const VpcFlowLogProvider = <Requirements = LiveRequirements>(
           if (flowLog?.FlowLogId !== undefined) {
             const owned = hasTags(internalTags, observedTags(flowLog));
             const recorded = output?.flowLogId === flowLog.FlowLogId;
+            if (!owned && recorded && olds !== undefined) {
+              return yield* new VpcFlowLogOwnershipMismatch({
+                flowLogId: flowLog.FlowLogId,
+              });
+            }
             if (!owned && !recorded) {
               return yield* new VpcFlowLogConflict({
                 flowLogId: flowLog.FlowLogId,

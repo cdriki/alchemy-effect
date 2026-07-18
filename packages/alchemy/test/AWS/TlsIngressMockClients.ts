@@ -33,7 +33,7 @@ export interface MockCertificate {
 
 export const makeCertificateClient = (
   initial: MockCertificate[] = [],
-  options: { pageSize?: number } = {},
+  options: { pageSize?: number; deleteAfterDescribe?: boolean } = {},
 ): {
   client: CertificateClient;
   calls: AwsCall[];
@@ -46,27 +46,40 @@ export const makeCertificateClient = (
       structuredClone(certificate),
     ]),
   );
+  const certificateInRegion = (certificateArn: string, region: string) =>
+    certificateArn.split(":")[3] === region;
+  let deleteAfterDescribe = options.deleteAfterDescribe ?? false;
 
   const listCertificates = (input: acm.ListCertificatesRequest) =>
     Effect.gen(function* () {
-      yield* recordCall(calls, "ListCertificates", input);
+      const region = yield* recordCall(calls, "ListCertificates", input);
       return {
-        CertificateSummaryList: [...certificates.values()].map(
-          ({ detail }) => ({
+        CertificateSummaryList: [...certificates.values()]
+          .filter(
+            ({ detail }) =>
+              detail.CertificateArn !== undefined &&
+              certificateInRegion(detail.CertificateArn, region),
+          )
+          .map(({ detail }) => ({
             CertificateArn: detail.CertificateArn,
             DomainName: detail.DomainName,
-          }),
-        ),
+          })),
       };
     });
 
   const listCertificatePages = (input: acm.ListCertificatesRequest) =>
     Stream.fromEffect(recordCall(calls, "ListCertificates", input)).pipe(
-      Stream.flatMap(() => {
-        const summaries = [...certificates.values()].map(({ detail }) => ({
-          CertificateArn: detail.CertificateArn,
-          DomainName: detail.DomainName,
-        }));
+      Stream.flatMap((region) => {
+        const summaries = [...certificates.values()]
+          .filter(
+            ({ detail }) =>
+              detail.CertificateArn !== undefined &&
+              certificateInRegion(detail.CertificateArn, region),
+          )
+          .map(({ detail }) => ({
+            CertificateArn: detail.CertificateArn,
+            DomainName: detail.DomainName,
+          }));
         const pageSize = options.pageSize ?? Math.max(summaries.length, 1);
         const pages: acm.ListCertificatesResponse[] = [];
         for (let index = 0; index < summaries.length; index += pageSize) {
@@ -104,20 +117,35 @@ export const makeCertificateClient = (
       }),
     describeCertificate: (input: acm.DescribeCertificateRequest) =>
       Effect.gen(function* () {
-        yield* recordCall(calls, "DescribeCertificate", input);
+        const region = yield* recordCall(calls, "DescribeCertificate", input);
         const certificate = certificates.get(input.CertificateArn);
-        if (!certificate) {
+        if (
+          !certificate ||
+          !certificateInRegion(input.CertificateArn, region)
+        ) {
           return yield* Effect.fail(
             new acm.ResourceNotFoundException({ message: "missing" }),
           );
         }
-        return { Certificate: structuredClone(certificate.detail) };
+        const detail = structuredClone(certificate.detail);
+        if (deleteAfterDescribe) {
+          deleteAfterDescribe = false;
+          certificates.delete(input.CertificateArn);
+        }
+        return { Certificate: detail };
       }),
     listTagsForCertificate: (input: acm.ListTagsForCertificateRequest) =>
       Effect.gen(function* () {
-        yield* recordCall(calls, "ListTagsForCertificate", input);
+        const region = yield* recordCall(
+          calls,
+          "ListTagsForCertificate",
+          input,
+        );
         const certificate = certificates.get(input.CertificateArn);
-        if (!certificate) {
+        if (
+          !certificate ||
+          !certificateInRegion(input.CertificateArn, region)
+        ) {
           return yield* Effect.fail(
             new acm.ResourceNotFoundException({ message: "missing" }),
           );
@@ -131,8 +159,16 @@ export const makeCertificateClient = (
       }),
     addTagsToCertificate: (input: acm.AddTagsToCertificateRequest) =>
       Effect.gen(function* () {
-        yield* recordCall(calls, "AddTagsToCertificate", input);
-        const certificate = certificates.get(input.CertificateArn)!;
+        const region = yield* recordCall(calls, "AddTagsToCertificate", input);
+        const certificate = certificates.get(input.CertificateArn);
+        if (
+          !certificate ||
+          !certificateInRegion(input.CertificateArn, region)
+        ) {
+          return yield* Effect.fail(
+            new acm.ResourceNotFoundException({ message: "missing" }),
+          );
+        }
         for (const { Key, Value } of input.Tags) {
           certificate.tags[Key] = Value ?? "";
         }
@@ -140,8 +176,20 @@ export const makeCertificateClient = (
       }),
     removeTagsFromCertificate: (input: acm.RemoveTagsFromCertificateRequest) =>
       Effect.gen(function* () {
-        yield* recordCall(calls, "RemoveTagsFromCertificate", input);
-        const certificate = certificates.get(input.CertificateArn)!;
+        const region = yield* recordCall(
+          calls,
+          "RemoveTagsFromCertificate",
+          input,
+        );
+        const certificate = certificates.get(input.CertificateArn);
+        if (
+          !certificate ||
+          !certificateInRegion(input.CertificateArn, region)
+        ) {
+          return yield* Effect.fail(
+            new acm.ResourceNotFoundException({ message: "missing" }),
+          );
+        }
         for (const { Key } of input.Tags) {
           delete certificate.tags[Key];
         }
@@ -149,8 +197,11 @@ export const makeCertificateClient = (
       }),
     deleteCertificate: (input: acm.DeleteCertificateRequest) =>
       Effect.gen(function* () {
-        yield* recordCall(calls, "DeleteCertificate", input);
-        if (!certificates.delete(input.CertificateArn)) {
+        const region = yield* recordCall(calls, "DeleteCertificate", input);
+        if (
+          !certificateInRegion(input.CertificateArn, region) ||
+          !certificates.delete(input.CertificateArn)
+        ) {
           return yield* Effect.fail(
             new acm.ResourceNotFoundException({ message: "missing" }),
           );
@@ -244,6 +295,7 @@ export const makeListenerClient = (
   options: {
     raceListener?: MockListener;
     deleteAfterDescribe?: boolean;
+    loadBalancerMissingOnTags?: boolean;
     attributeDefaults?: Record<string, string>;
     omitCreateListenerArn?: boolean;
     omitModifyListenerArn?: boolean;
@@ -454,6 +506,11 @@ export const makeListenerClient = (
     describeTags: (input: elbv2.DescribeTagsInput) =>
       Effect.gen(function* () {
         yield* recordCall(calls, "DescribeTags", input);
+        if (options.loadBalancerMissingOnTags) {
+          return yield* Effect.fail(
+            new elbv2.LoadBalancerNotFoundException({ Message: "missing" }),
+          );
+        }
         if (
           (input.ResourceArns ?? []).some(
             (resourceArn) => !listeners.has(resourceArn),

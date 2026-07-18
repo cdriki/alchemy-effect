@@ -1,9 +1,11 @@
 import {
+  InvalidListenerResponse,
   Listener,
   ListenerProvider,
   type ListenerArn,
+  type ListenerClient,
   type ListenerProps,
-} from "@/AWS/ELBv2/Listener.ts";
+} from "@/AWS/ELBv2/index.ts";
 import { Unowned } from "@/AdoptPolicy.ts";
 import * as Provider from "@/Provider.ts";
 import { expect, it } from "alchemy-test";
@@ -143,7 +145,7 @@ it.live("adopts owned listeners and rejects foreign port collisions", () => {
     listenerState(foreignArn, { tags: { Name: "foreign" } }),
   ]);
 
-  const read = (client: Parameters<typeof ListenerProvider>[0]) =>
+  const read = (client: ListenerClient) =>
     Effect.gen(function* () {
       const provider = yield* Provider.findProvider(Listener);
       return yield* provider.read!({
@@ -218,7 +220,7 @@ it.live("fails with a typed error when AWS omits a listener ARN", () => {
   );
 
   const reconcile = (
-    client: Parameters<typeof ListenerProvider>[0],
+    client: ListenerClient,
     output: Listener["Attributes"] | undefined,
   ) =>
     Effect.gen(function* () {
@@ -258,6 +260,8 @@ it.live("fails with a typed error when AWS omits a listener ARN", () => {
       _tag: "AWS.ELBv2.Listener.InvalidResponse",
       operation: "ModifyListener",
     });
+    expect(createError).toBeInstanceOf(InvalidListenerResponse);
+    expect(modifyError).toBeInstanceOf(InvalidListenerResponse);
   });
 });
 
@@ -348,6 +352,46 @@ it.live("repairs observed listener, HSTS, and tag drift", () => {
     expect(mock.calls.map(({ operation }) => operation)).toContain(
       "RemoveTags",
     );
+  }).pipe(
+    Effect.provide(ListenerProvider(mock.client)),
+    provideAwsLifecycle("eu-south-1"),
+  );
+});
+
+it.live("refuses cached listener mutation after ownership drift", () => {
+  const arn = makeListenerArn("foreign-cached");
+  const mock = makeListenerClient([
+    listenerState(arn, {
+      listener: {
+        ...listenerState(arn).listener,
+        SslPolicy: "ELBSecurityPolicy-2016-08",
+      },
+      attributes: { [hstsKey]: "max-age=60" },
+      tags: {
+        "alchemy::stack": "other-stack",
+        "alchemy::stage": "production",
+        "alchemy::id": "OtherListener",
+      },
+    }),
+  ]);
+  return Effect.gen(function* () {
+    const provider = yield* Provider.findProvider(Listener);
+    const error = yield* provider
+      .reconcile({
+        ...lifecycleInput,
+        news: props,
+        olds: props,
+        output: listenerOutput(arn),
+        session: testSession,
+      })
+      .pipe(Effect.flip);
+
+    expect(error).toMatchObject({ _tag: "OwnedBySomeoneElse" });
+    expect(
+      mock.calls.filter(({ operation }) =>
+        /^(Modify|Add|Remove|Delete)/.test(operation),
+      ),
+    ).toEqual([]);
   }).pipe(
     Effect.provide(ListenerProvider(mock.client)),
     provideAwsLifecycle("eu-south-1"),
@@ -646,7 +690,54 @@ it.live("replaces only when the load balancer changes", () => {
   );
 });
 
-it.live("deletes an already-missing listener idempotently", () => {
+it.live("deletes only listeners whose live ownership still matches", () => {
+  const ownedArn = makeListenerArn("owned-delete");
+  const foreignArn = makeListenerArn("foreign-delete");
+  const owned = makeListenerClient([listenerState(ownedArn)]);
+  const foreign = makeListenerClient([
+    listenerState(foreignArn, {
+      tags: {
+        "alchemy::stack": "other-stack",
+        "alchemy::stage": "production",
+        "alchemy::id": "OtherListener",
+      },
+    }),
+  ]);
+  return Effect.gen(function* () {
+    const deleteWith = (
+      client: ListenerClient,
+      output: Listener["Attributes"],
+    ) =>
+      Effect.gen(function* () {
+        const provider = yield* Provider.findProvider(Listener);
+        return yield* provider.delete({
+          ...lifecycleInput,
+          olds: props,
+          output,
+          session: testSession,
+        });
+      }).pipe(
+        Effect.provide(ListenerProvider(client)),
+        provideAwsLifecycle("eu-south-1"),
+      );
+
+    yield* deleteWith(owned.client, listenerOutput(ownedArn));
+    const error = yield* deleteWith(
+      foreign.client,
+      listenerOutput(foreignArn),
+    ).pipe(Effect.flip);
+
+    expect(error).toMatchObject({ _tag: "OwnedBySomeoneElse" });
+    expect(owned.calls.map(({ operation }) => operation)).toContain(
+      "DeleteListener",
+    );
+    expect(foreign.calls.map(({ operation }) => operation)).not.toContain(
+      "DeleteListener",
+    );
+  });
+});
+
+it.live("treats an already-missing listener as deleted", () => {
   const arn = makeListenerArn("missing");
   const mock = makeListenerClient();
   return Effect.gen(function* () {
@@ -658,8 +749,30 @@ it.live("deletes an already-missing listener idempotently", () => {
       session: testSession,
     });
     expect(mock.calls.map(({ operation }) => operation)).toEqual([
-      "DeleteListener",
+      "DescribeListeners",
     ]);
+  }).pipe(
+    Effect.provide(ListenerProvider(mock.client)),
+    provideAwsLifecycle("eu-south-1"),
+  );
+});
+
+it.live("treats a concurrently deleted listener parent as deleted", () => {
+  const arn = makeListenerArn("missing-parent");
+  const mock = makeListenerClient([listenerState(arn)], {
+    loadBalancerMissingOnTags: true,
+  });
+  return Effect.gen(function* () {
+    const provider = yield* Provider.findProvider(Listener);
+    yield* provider.delete({
+      ...lifecycleInput,
+      olds: props,
+      output: listenerOutput(arn),
+      session: testSession,
+    });
+    expect(mock.calls.map(({ operation }) => operation)).not.toContain(
+      "DeleteListener",
+    );
   }).pipe(
     Effect.provide(ListenerProvider(mock.client)),
     provideAwsLifecycle("eu-south-1"),

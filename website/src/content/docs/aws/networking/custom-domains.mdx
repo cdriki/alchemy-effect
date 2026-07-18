@@ -161,10 +161,11 @@ yield* AWS.ApiGateway.BasePathMapping("Root", {
 });
 ```
 
-One region caveat: a `REGIONAL` domain needs its certificate in the API's own
-region, while `AWS.ACM.Certificate` always issues in `us-east-1`. Deploying
-to `us-east-1` works as written; in any other region, pass the ARN of a
-certificate that already exists there as `regionalCertificateArn`.
+A `REGIONAL` domain needs its certificate in the API's own region.
+`AWS.ACM.Certificate` defaults to the stack's AWS region, so the example works
+when the certificate and API deploy together. CloudFront and edge-optimized
+callers must instead request their certificate explicitly with
+`region: "us-east-1"`.
 
 ## Point DNS at the API
 

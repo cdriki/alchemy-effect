@@ -173,14 +173,16 @@ it.live("requests an ACM certificate in the current AWS region", () => {
     expect(output.certificateArn).toContain("arn:aws:acm:eu-south-1:");
     expect(mock.calls.map(({ operation }) => operation)).toEqual([
       "ListCertificates",
+      "ListCertificates",
       "RequestCertificate",
       "DescribeCertificate",
       "ListTagsForCertificate",
       "ListTagsForCertificate",
     ]);
-    expect(mock.calls.every(({ region }) => region === "eu-south-1")).toBe(
-      true,
-    );
+    expect(
+      mock.calls.find(({ operation }) => operation === "RequestCertificate")
+        ?.region,
+    ).toBe("eu-south-1");
     expect(mock.calls[0]?.input).toMatchObject({
       Includes: {
         keyTypes: expect.arrayContaining(["RSA_2048", "EC_prime256v1"]),
@@ -742,10 +744,48 @@ it.live(
         newBindings: [],
         output: undefined,
       });
+      const legacy = yield* provider.diff!({
+        ...lifecycleInput,
+        olds: props,
+        news: props,
+        oldBindings: [],
+        newBindings: [],
+        output: {
+          certificateArn:
+            "arn:aws:acm:us-east-1:123456789012:certificate/legacy",
+          region: "us-east-1",
+        } as never,
+      });
+      const legacyArnOnly = yield* provider.diff!({
+        ...lifecycleInput,
+        olds: props,
+        news: props,
+        oldBindings: [],
+        newBindings: [],
+        output: {
+          certificateArn:
+            "arn:aws:acm:us-east-1:123456789012:certificate/legacy-arn-only",
+        } as never,
+      });
+      const explicitRemoval = yield* provider.diff!({
+        ...lifecycleInput,
+        olds: { ...props, region: "us-east-1" },
+        news: props,
+        oldBindings: [],
+        newBindings: [],
+        output: {
+          certificateArn:
+            "arn:aws:acm:us-east-1:123456789012:certificate/explicit",
+          region: "us-east-1",
+        } as never,
+      });
 
       expect(same).toBeUndefined();
       expect(changed).toEqual({ action: "replace" });
       expect(renamed).toEqual({ action: "replace" });
+      expect(legacy).toBeUndefined();
+      expect(legacyArnOnly).toBeUndefined();
+      expect(explicitRemoval).toEqual({ action: "replace" });
     }).pipe(
       Effect.provide(CertificateProvider(mock.client)),
       provideAwsLifecycle("eu-south-1"),
@@ -753,8 +793,280 @@ it.live(
   },
 );
 
+it.live("recovers attr-less legacy certificates from us-east-1", () => {
+  const arn = "arn:aws:acm:us-east-1:123456789012:certificate/legacy-recovery";
+  const mock = makeCertificateClient([
+    {
+      detail: {
+        CertificateArn: arn,
+        DomainName: props.domainName,
+        SubjectAlternativeNames: props.subjectAlternativeNames,
+        Status: "ISSUED",
+      },
+      tags: {
+        "alchemy::stack": "tls-ingress-test",
+        "alchemy::stage": "test",
+        "alchemy::id": "ApiCertificate",
+        Name: "jobs-api-certificate",
+      },
+    },
+  ]);
+  return Effect.gen(function* () {
+    const provider = yield* Provider.findProvider(Certificate);
+    const output = yield* provider.reconcile({
+      ...lifecycleInput,
+      news: props,
+      olds: undefined,
+      output: undefined,
+      session: testSession,
+    });
+
+    expect(output).toMatchObject({ certificateArn: arn, region: "us-east-1" });
+    expect(
+      mock.calls
+        .filter(({ operation }) => operation === "ListCertificates")
+        .map(({ region }) => region),
+    ).toEqual(["eu-south-1", "us-east-1"]);
+    expect(
+      mock.calls.some(({ operation }) => operation === "RequestCertificate"),
+    ).toBe(false);
+  }).pipe(
+    Effect.provide(CertificateProvider(mock.client)),
+    provideAwsLifecycle("eu-south-1"),
+  );
+});
+
 it.live(
-  "deletes legacy and already-missing certificates in their ARN region",
+  "lists ambient and legacy certificate regions without duplicates",
+  () => {
+    const ambientArn =
+      "arn:aws:acm:eu-south-1:123456789012:certificate/ambient";
+    const legacyArn =
+      "arn:aws:acm:us-east-1:123456789012:certificate/legacy-list";
+    const certificates = [
+      {
+        detail: {
+          CertificateArn: ambientArn,
+          DomainName: "ambient.example.com",
+          Status: "ISSUED" as const,
+        },
+        tags: {
+          "alchemy::stack": "tls-ingress-test",
+          "alchemy::stage": "test",
+          "alchemy::id": "AmbientCertificate",
+        },
+      },
+      {
+        detail: {
+          CertificateArn: legacyArn,
+          DomainName: "legacy.example.com",
+          Status: "ISSUED" as const,
+        },
+        tags: {
+          "alchemy::stack": "legacy-stack",
+          "alchemy::stage": "production",
+          "alchemy::id": "LegacyCertificate",
+        },
+      },
+    ];
+    const regional = makeCertificateClient(certificates);
+    const east = makeCertificateClient(certificates);
+    return Effect.gen(function* () {
+      const regionalRows = yield* Effect.gen(function* () {
+        const provider = yield* Provider.findProvider(Certificate);
+        const rows = yield* provider.list();
+        const legacy = rows.find(
+          ({ certificateArn }) => certificateArn === legacyArn,
+        )!;
+        yield* provider.delete({
+          ...lifecycleInput,
+          id: legacyArn,
+          fqn: legacyArn,
+          instanceId: "",
+          olds: props,
+          output: legacy,
+          session: testSession,
+        });
+        return rows;
+      }).pipe(
+        Effect.provide(CertificateProvider(regional.client)),
+        provideAwsLifecycle("eu-south-1"),
+      );
+      const eastRows = yield* Effect.gen(function* () {
+        const provider = yield* Provider.findProvider(Certificate);
+        return yield* provider.list();
+      }).pipe(
+        Effect.provide(CertificateProvider(east.client)),
+        provideAwsLifecycle("us-east-1"),
+      );
+
+      expect(
+        regionalRows.map(({ certificateArn }) => certificateArn).sort(),
+      ).toEqual([ambientArn, legacyArn].sort());
+      expect(
+        regional.calls
+          .filter(({ operation }) => operation === "ListCertificates")
+          .map(({ region }) => region),
+      ).toEqual(["eu-south-1", "us-east-1"]);
+      expect(
+        regional.calls.find(
+          ({ operation }) => operation === "DeleteCertificate",
+        ),
+      ).toMatchObject({ region: "us-east-1" });
+      expect(eastRows).toHaveLength(1);
+      expect(
+        east.calls.filter(({ operation }) => operation === "ListCertificates"),
+      ).toHaveLength(1);
+    });
+  },
+);
+
+it.live("refuses cached certificate mutation after ownership drift", () => {
+  const arn = "arn:aws:acm:eu-south-1:123456789012:certificate/ownership-drift";
+  const mock = makeCertificateClient([
+    {
+      detail: {
+        CertificateArn: arn,
+        DomainName: props.domainName,
+        SubjectAlternativeNames: props.subjectAlternativeNames,
+        Status: "ISSUED",
+      },
+      tags: {
+        "alchemy::stack": "other-stack",
+        "alchemy::stage": "production",
+        "alchemy::id": "OtherCertificate",
+      },
+    },
+  ]);
+  return Effect.gen(function* () {
+    const provider = yield* Provider.findProvider(Certificate);
+    const error = yield* provider
+      .reconcile({
+        ...lifecycleInput,
+        news: props,
+        olds: props,
+        output: {
+          certificateArn: arn,
+          region: "eu-south-1",
+          tags: {
+            "alchemy::stack": "tls-ingress-test",
+            "alchemy::stage": "test",
+            "alchemy::id": "ApiCertificate",
+          },
+        } as never,
+        session: testSession,
+      })
+      .pipe(Effect.flip);
+
+    expect(error).toMatchObject({ _tag: "OwnedBySomeoneElse" });
+    expect(
+      mock.calls.some(({ operation }) =>
+        [
+          "AddTagsToCertificate",
+          "RemoveTagsFromCertificate",
+          "DeleteCertificate",
+        ].includes(operation),
+      ),
+    ).toBe(false);
+  }).pipe(
+    Effect.provide(CertificateProvider(mock.client)),
+    provideAwsLifecycle("eu-south-1"),
+  );
+});
+
+it.live("refuses cached certificate deletion after ownership drift", () => {
+  const arn =
+    "arn:aws:acm:eu-south-1:123456789012:certificate/delete-ownership-drift";
+  const mock = makeCertificateClient([
+    {
+      detail: {
+        CertificateArn: arn,
+        DomainName: props.domainName,
+        Status: "ISSUED",
+      },
+      tags: {
+        "alchemy::stack": "other-stack",
+        "alchemy::stage": "production",
+        "alchemy::id": "OtherCertificate",
+      },
+    },
+  ]);
+  return Effect.gen(function* () {
+    const provider = yield* Provider.findProvider(Certificate);
+    const error = yield* provider
+      .delete({
+        ...lifecycleInput,
+        olds: props,
+        output: {
+          certificateArn: arn,
+          region: "eu-south-1",
+          tags: {
+            "alchemy::stack": "tls-ingress-test",
+            "alchemy::stage": "test",
+            "alchemy::id": "ApiCertificate",
+          },
+        } as never,
+        session: testSession,
+      })
+      .pipe(Effect.flip);
+
+    expect(error).toMatchObject({ _tag: "OwnedBySomeoneElse" });
+    expect(
+      mock.calls.some(({ operation }) => operation === "DeleteCertificate"),
+    ).toBe(false);
+  }).pipe(
+    Effect.provide(CertificateProvider(mock.client)),
+    provideAwsLifecycle("eu-south-1"),
+  );
+});
+
+it.live("treats disappearance during certificate deletion as complete", () => {
+  const arn = "arn:aws:acm:eu-south-1:123456789012:certificate/delete-race";
+  const mock = makeCertificateClient(
+    [
+      {
+        detail: {
+          CertificateArn: arn,
+          DomainName: props.domainName,
+          Status: "ISSUED",
+        },
+        tags: {
+          "alchemy::stack": "tls-ingress-test",
+          "alchemy::stage": "test",
+          "alchemy::id": "ApiCertificate",
+        },
+      },
+    ],
+    { deleteAfterDescribe: true },
+  );
+  return Effect.gen(function* () {
+    const provider = yield* Provider.findProvider(Certificate);
+    yield* provider.delete({
+      ...lifecycleInput,
+      olds: props,
+      output: {
+        certificateArn: arn,
+        region: "eu-south-1",
+        tags: {
+          "alchemy::stack": "tls-ingress-test",
+          "alchemy::stage": "test",
+          "alchemy::id": "ApiCertificate",
+        },
+      } as never,
+      session: testSession,
+    });
+
+    expect(
+      mock.calls.some(({ operation }) => operation === "DeleteCertificate"),
+    ).toBe(false);
+  }).pipe(
+    Effect.provide(CertificateProvider(mock.client)),
+    provideAwsLifecycle("eu-south-1"),
+  );
+});
+
+it.live(
+  "treats missing certificate deletion as complete in its ARN region",
   () => {
     const arn =
       "arn:aws:acm:us-east-1:123456789012:certificate/legacy-certificate";
@@ -770,7 +1082,7 @@ it.live(
 
       expect(mock.calls).toEqual([
         {
-          operation: "DeleteCertificate",
+          operation: "DescribeCertificate",
           input: { CertificateArn: arn },
           region: "us-east-1",
         },

@@ -1180,43 +1180,53 @@ it.effect(
   },
 );
 
-it.effect("restores ownership tags on an engine-recorded flow log", () => {
-  const { client } = makeClient([matchingFlowLog()]);
+it.effect("refuses cached flow-log mutation after ownership drift", () => {
+  const { client, operations } = makeClient([
+    matchingFlowLog({
+      Tags: [
+        { Key: "alchemy::stack", Value: "other-stack" },
+        { Key: "alchemy::stage", Value: "production" },
+        { Key: "alchemy::id", Value: "OtherFlowLog" },
+      ],
+    }),
+  ]);
   return withProvider(client, (provider) =>
     Effect.gen(function* () {
-      const output = yield* provider.reconcile({
-        id: "FlowLog",
-        fqn: "FlowLog",
-        instanceId: "instance-1",
-        news: props,
-        olds: props,
-        output: {
-          flowLogId: "fl-existing",
-          flowLogArn:
-            "arn:aws:ec2:eu-south-1:123456789012:vpc-flow-log/fl-existing",
-          resourceId: props.resourceId,
-          resourceType: props.resourceType,
-          trafficType: props.trafficType,
-          logDestinationType: props.logDestinationType,
-          logDestinationArn: props.logDestinationArn,
-          deliverLogsPermissionArn: props.deliverLogsPermissionArn,
-          maxAggregationInterval: 60,
-          tags: {
-            "alchemy::stack": "test-stack",
-            "alchemy::stage": "test",
-            "alchemy::id": "FlowLog",
+      const error = yield* provider
+        .reconcile({
+          id: "FlowLog",
+          fqn: "FlowLog",
+          instanceId: "instance-1",
+          news: props,
+          olds: props,
+          output: {
+            flowLogId: "fl-existing",
+            flowLogArn:
+              "arn:aws:ec2:eu-south-1:123456789012:vpc-flow-log/fl-existing",
+            resourceId: props.resourceId,
+            resourceType: props.resourceType,
+            trafficType: props.trafficType,
+            logDestinationType: props.logDestinationType,
+            logDestinationArn: props.logDestinationArn,
+            deliverLogsPermissionArn: props.deliverLogsPermissionArn,
+            maxAggregationInterval: 60,
+            tags: {
+              "alchemy::stack": "test-stack",
+              "alchemy::stage": "test",
+              "alchemy::id": "FlowLog",
+            },
           },
-        },
-        session,
-        bindings: [],
-      });
+          session,
+          bindings: [],
+        })
+        .pipe(Effect.flip);
 
-      expect(output.tags).toEqual({
-        "alchemy::stack": "test-stack",
-        "alchemy::stage": "test",
-        "alchemy::id": "FlowLog",
-        Name: "test-flow-log",
-      });
+      expect(error._tag).toBe("VpcFlowLogOwnershipMismatch");
+      expect(
+        operations.some(({ name }) =>
+          ["createTags", "deleteTags", "deleteFlowLogs"].includes(name),
+        ),
+      ).toBe(false);
     }),
   );
 });
