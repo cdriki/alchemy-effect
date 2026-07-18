@@ -6,6 +6,7 @@ import { Unowned } from "../../AdoptPolicy.ts";
 import type { ScopedPlanStatusSession } from "../../Cli/Cli.ts";
 import { deepEqual, isResolved } from "../../Diff.ts";
 import * as Provider from "../../Provider.ts";
+import { ReadIdentityUnavailable } from "../../Provider.ts";
 import { Resource } from "../../Resource.ts";
 import {
   createInternalTags,
@@ -289,6 +290,13 @@ const observedTags = (flowLog: ec2.FlowLog): Record<string, string> =>
         : [[tag.Key, tag.Value]],
     ),
   );
+
+const generationTag = "alchemy::instance-id";
+
+const hasOwnershipTags = (tags: Record<string, string>) =>
+  tags["alchemy::stack"] !== undefined &&
+  tags["alchemy::stage"] !== undefined &&
+  tags["alchemy::id"] !== undefined;
 
 const destinationOptionsFromProps = (
   options: VpcFlowLogDestinationOptions | undefined,
@@ -651,6 +659,7 @@ export const VpcFlowLogProvider = <Requirements = LiveRequirements>(
         props: VpcFlowLogProps,
         internalTags: Record<string, string>,
         includeOwnedDrift = false,
+        instanceId?: string,
       ) {
         const candidates = yield* describeAll({
           Filter: [{ Name: "resource-id", Values: [props.resourceId] }],
@@ -666,16 +675,20 @@ export const VpcFlowLogProvider = <Requirements = LiveRequirements>(
         const matching = sorted.filter((flowLog) =>
           matchesProps(flowLog, props),
         );
+        const ownership =
+          instanceId === undefined
+            ? internalTags
+            : { ...internalTags, [generationTag]: instanceId };
         return (
           matching.find((flowLog) =>
-            hasTags(internalTags, observedTags(flowLog)),
+            hasTags(ownership, observedTags(flowLog)),
           ) ??
           (includeOwnedDrift
             ? sorted.find((flowLog) =>
-                hasTags(internalTags, observedTags(flowLog)),
+                hasTags(ownership, observedTags(flowLog)),
               )
             : undefined) ??
-          matching[0]
+          (instanceId === undefined ? matching[0] : undefined)
         );
       });
 
@@ -755,23 +768,41 @@ export const VpcFlowLogProvider = <Requirements = LiveRequirements>(
           }
         }),
 
-        read: Effect.fn(function* ({ id, olds, output }) {
+        read: Effect.fn(function* ({ id, instanceId, olds, output, recovery }) {
           yield* validateProps(olds);
           const { accountId, region } = yield* AWSEnvironment.current;
           const internalTags = yield* createInternalTags(id);
           const flowLog = output?.flowLogId
             ? yield* describeById(output.flowLogId)
-            : yield* findCandidate(olds, internalTags, true);
+            : yield* findCandidate(
+                olds,
+                internalTags,
+                true,
+                recovery ? instanceId : undefined,
+              );
+          if (flowLog === undefined && recovery) {
+            const ambiguous = yield* findCandidate(olds, internalTags, true);
+            if (ambiguous !== undefined) {
+              return yield* new ReadIdentityUnavailable({
+                message: `Cannot recover VPC flow log generation '${instanceId}' from logical ownership tags`,
+              });
+            }
+          }
           if (flowLog?.FlowLogId === undefined) return undefined;
           const resourceType = resourceTypeFromId(flowLog.ResourceId);
           if (resourceType === undefined) return undefined;
+          const tags = observedTags(flowLog);
           const attributes = toAttributes(
             flowLog,
             resourceType,
             region,
             accountId,
           );
-          return hasTags(internalTags, observedTags(flowLog))
+          const generationMatches =
+            !recovery ||
+            output?.tags[generationTag] === undefined ||
+            tags[generationTag] === instanceId;
+          return hasTags(internalTags, tags) && generationMatches
             ? attributes
             : Unowned(attributes);
         }),
@@ -782,10 +813,12 @@ export const VpcFlowLogProvider = <Requirements = LiveRequirements>(
             const flowLogs = yield* describeAll({ MaxResults: 1000 });
             return flowLogs.flatMap((flowLog) => {
               const resourceType = resourceTypeFromId(flowLog.ResourceId);
+              const tags = observedTags(flowLog);
               return flowLog.FlowLogId === undefined ||
                 flowLog.ResourceId === undefined ||
                 flowLog.FlowLogStatus?.toUpperCase() === "DELETED" ||
-                resourceType === undefined
+                resourceType === undefined ||
+                !hasOwnershipTags(tags)
                 ? []
                 : [toAttributes(flowLog, resourceType, region, accountId)];
             });
@@ -795,24 +828,55 @@ export const VpcFlowLogProvider = <Requirements = LiveRequirements>(
           id,
           instanceId,
           news,
-          olds,
           output,
+          operation,
           session,
         }) {
           yield* validateProps(news);
           const { accountId, region } = yield* AWSEnvironment.current;
           const internalTags = yield* createInternalTags(id);
-          const desiredTags = { ...news.tags, ...internalTags };
+          const generationTags = {
+            ...internalTags,
+            [generationTag]: instanceId,
+          };
+          const desiredTags = {
+            ...news.tags,
+            ...(output?.flowLogId === undefined ||
+            operation === "adopt" ||
+            output.tags[generationTag] !== undefined
+              ? generationTags
+              : internalTags),
+          };
 
           let flowLog = output?.flowLogId
             ? yield* describeById(output.flowLogId)
             : undefined;
-          flowLog ??= yield* findCandidate(news, internalTags);
+          flowLog ??= yield* findCandidate(
+            news,
+            internalTags,
+            false,
+            instanceId,
+          );
+
+          if (flowLog === undefined) {
+            const collision = yield* findCandidate(news, internalTags);
+            if (collision?.FlowLogId !== undefined) {
+              return yield* new VpcFlowLogConflict({
+                flowLogId: collision.FlowLogId,
+                resourceId: news.resourceId,
+              });
+            }
+          }
 
           if (flowLog?.FlowLogId !== undefined) {
-            const owned = hasTags(internalTags, observedTags(flowLog));
             const recorded = output?.flowLogId === flowLog.FlowLogId;
-            if (!owned && recorded && olds !== undefined) {
+            const tags = observedTags(flowLog);
+            const owned =
+              hasTags(generationTags, tags) ||
+              (recorded &&
+                output?.tags[generationTag] === undefined &&
+                hasTags(internalTags, tags));
+            if (!owned && recorded && operation !== "adopt") {
               return yield* new VpcFlowLogOwnershipMismatch({
                 flowLogId: flowLog.FlowLogId,
               });
@@ -865,7 +929,12 @@ export const VpcFlowLogProvider = <Requirements = LiveRequirements>(
                 )
               ) {
                 flowLog = yield* Effect.gen(function* () {
-                  const candidate = yield* findCandidate(news, internalTags);
+                  const candidate = yield* findCandidate(
+                    news,
+                    internalTags,
+                    false,
+                    instanceId,
+                  );
                   if (candidate === undefined) {
                     return yield* new VpcFlowLogNotVisible({
                       flowLogId: "FlowLogAlreadyExists",
@@ -878,7 +947,7 @@ export const VpcFlowLogProvider = <Requirements = LiveRequirements>(
                     schedule: consistencySchedule,
                   }),
                 );
-                if (!hasTags(internalTags, observedTags(flowLog))) {
+                if (!hasTags(generationTags, observedTags(flowLog))) {
                   return yield* new VpcFlowLogConflict({
                     flowLogId: flowLog.FlowLogId ?? "unknown",
                     resourceId: news.resourceId,
@@ -944,12 +1013,25 @@ export const VpcFlowLogProvider = <Requirements = LiveRequirements>(
             "alchemy::stage": output.tags["alchemy::stage"],
             "alchemy::id": output.tags["alchemy::id"],
           };
-          const owned =
+          const persistedGeneration = output.tags[generationTag];
+          const expectedOwnership =
             instanceId === ""
-              ? Object.values(listedOwnership).every(
-                  (value) => value !== undefined,
-                ) && hasTags(listedOwnership, tags)
-              : hasTags(yield* createInternalTags(id), tags);
+              ? {
+                  ...listedOwnership,
+                  ...(persistedGeneration === undefined
+                    ? {}
+                    : { [generationTag]: persistedGeneration }),
+                }
+              : {
+                  ...(yield* createInternalTags(id)),
+                  ...(persistedGeneration === undefined
+                    ? {}
+                    : { [generationTag]: instanceId }),
+                };
+          const owned =
+            Object.entries(expectedOwnership).every(
+              ([, value]) => value !== undefined,
+            ) && hasTags(expectedOwnership as Record<string, string>, tags);
           if (!owned) {
             return yield* new VpcFlowLogOwnershipMismatch({
               flowLogId: output.flowLogId,

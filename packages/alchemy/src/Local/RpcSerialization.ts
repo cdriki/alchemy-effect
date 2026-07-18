@@ -29,7 +29,17 @@ type RpcWrappedStreamHandler<Args extends Array<any>, Success, Error> = (
 type RpcSerializedStream<Success, _Error> = ReadableStream<Success>;
 
 type RpcSerializedExit<Success, Error> =
-  | { _tag: "Success"; result: RpcSerializedSuccess<Success> }
+  | {
+      _tag: "Success";
+      result: Extract<RpcSerializedSuccess<Success>, { _tag: "Owned" }>;
+      value: Success;
+      ownershipVersion: 1;
+    }
+  | {
+      _tag: "OwnershipRequired";
+      result: Extract<RpcSerializedSuccess<Success>, { _tag: "Unowned" }>;
+      ownershipVersion: 1;
+    }
   | { _tag: "Success"; value: Success }
   | { _tag: "Failure"; cause: Array<RpcSerializedCause<Error>> };
 
@@ -155,7 +165,15 @@ const wrapRpcEffectHandler = <Args extends Array<any>, Success, Error>(
     Effect.exit,
     Effect.map((exit): RpcSerializedExit<Success, Error> => {
       if (exit._tag === "Success") {
-        return { _tag: "Success", result: serializeSuccess(exit.value) };
+        const result = serializeSuccess(exit.value);
+        return result._tag === "Unowned"
+          ? { _tag: "OwnershipRequired", result, ownershipVersion: 1 }
+          : {
+              _tag: "Success",
+              result,
+              value: exit.value,
+              ownershipVersion: 1,
+            };
       }
       return {
         _tag: "Failure",
@@ -197,6 +215,9 @@ const unwrapRpcEffectHandler = <Args extends Array<any>, Success, Error>(
         return Exit.succeed(
           "result" in exit ? deserializeSuccess(exit.result) : exit.value,
         );
+      }
+      if (exit._tag === "OwnershipRequired") {
+        return Exit.succeed(deserializeSuccess(exit.result));
       }
       return Exit.failCause(
         Cause.fromReasons(

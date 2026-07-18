@@ -641,6 +641,51 @@ describe("deleteFirst replacements", () => {
       }),
   );
 
+  test.provider(
+    "pops a deleted generation before creating its replacement",
+    (stack) =>
+      Effect.gen(function* () {
+        yield* DeleteFirstResource("R", { replaceString: "v1" }).pipe(
+          stack.deploy,
+        );
+
+        let deletes = 0;
+        const failed = yield* DeleteFirstResource("R", {
+          replaceString: "v2",
+        }).pipe(
+          stack.deploy,
+          hook({
+            delete: () =>
+              Effect.sync(() => {
+                deletes += 1;
+              }),
+            create: () => Effect.fail(new Error("create failed")),
+          }),
+          Effect.exit,
+        );
+
+        expect(Exit.isFailure(failed)).toBe(true);
+        const interrupted = yield* getState("R");
+        expect(interrupted?.status).toBe("creating");
+        expect((interrupted as { old?: unknown }).old).toBeUndefined();
+
+        const output = yield* DeleteFirstResource("R", {
+          replaceString: "v2",
+        }).pipe(
+          stack.deploy,
+          hook({
+            delete: () =>
+              Effect.sync(() => {
+                deletes += 1;
+              }),
+          }),
+        );
+
+        expect(deletes).toBe(1);
+        expect(output.replaceString).toBe("v2");
+      }),
+  );
+
   test.provider("revalidates ownership immediately before delete", (stack) =>
     Effect.gen(function* () {
       yield* DeleteFirstResource("R", { replaceString: "v1" }).pipe(

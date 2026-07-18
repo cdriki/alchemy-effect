@@ -164,6 +164,7 @@ const revalidateBeforeDelete = Effect.fn(function* (input: {
   props: Record<string, any>;
   output: Record<string, any> | undefined;
   interrupted: boolean;
+  requireIdentity?: boolean;
   message: string;
 }) {
   const read = input.provider.read;
@@ -177,7 +178,7 @@ const revalidateBeforeDelete = Effect.fn(function* (input: {
     fqn: input.fqn,
     instanceId: input.instanceId,
     olds: input.props,
-    output: input.interrupted ? undefined : input.output,
+    output: input.output,
     recovery: input.interrupted || undefined,
   }).pipe(
     instrumentLifecycle(
@@ -188,6 +189,15 @@ const revalidateBeforeDelete = Effect.fn(function* (input: {
       input.instanceId,
     ),
   );
+  if (
+    observed === undefined &&
+    input.requireIdentity === true &&
+    input.output === undefined
+  ) {
+    return yield* new ReadIdentityUnavailable({
+      message: `Cannot delete resource '${input.fqn}' because the interrupted deletion has no recoverable identity`,
+    });
+  }
   if (observed === undefined) return undefined;
   if (
     Unowned.is(observed) &&
@@ -732,6 +742,7 @@ const executeNode = (
             session: scopedSession,
             olds: undefined,
             output: attr,
+            operation: node.state ? "recover" : "create",
           })
           .pipe(
             instrumentLifecycle(
@@ -863,6 +874,9 @@ const executeNode = (
             session: scopedSession,
             olds: previousProps,
             output: node.state.attr,
+            operation:
+              node.reconcileOperation ??
+              (node.state.status === "updating" ? "recover" : "update"),
           })
           .pipe(
             instrumentLifecycle(
@@ -1033,6 +1047,7 @@ const executeNode = (
                 props: old.props,
                 output: undefined,
                 interrupted: true,
+                requireIdentity: old.status === "deleting",
                 message:
                   `Cannot delete recovered replacement resource '${fqn}' (${node.resource.Type}): ` +
                   "the cloud resource exists but ownership cannot be proven. " +
@@ -1073,6 +1088,7 @@ const executeNode = (
                 props: old.props,
                 output: deleteAttr,
                 interrupted,
+                requireIdentity: interrupted,
                 message:
                   `Cannot delete replacement resource '${fqn}' (${node.resource.Type}): ` +
                   "the cloud resource exists but ownership cannot be proven. " +
@@ -1110,6 +1126,19 @@ const executeNode = (
             "Deleting previous resource before creating its replacement (deleteFirst)...",
           );
           yield* deleteOldGenerations(replState.old);
+          yield* commit<CreatingResourceState>({
+            status: "creating",
+            fqn,
+            logicalId,
+            instanceId,
+            resourceType: node.resource.Type,
+            props: node.props,
+            attr: replState.attr,
+            providerVersion: node.provider.version ?? 0,
+            bindings: excludeDeletedBindings(node.bindings),
+            downstream: node.downstream,
+            removalPolicy: node.resource.RemovalPolicy,
+          });
         }
 
         let attr: any = replState.attr;
@@ -1198,6 +1227,9 @@ const executeNode = (
             session: scopedSession,
             olds: undefined,
             output: attr,
+            operation:
+              node.reconcileOperation ??
+              (node.state.status === "replacing" ? "recover" : "create"),
           })
           .pipe(
             instrumentLifecycle(
@@ -1574,6 +1606,7 @@ const converge = Effect.fn(function* (
           session: scopedSession,
           olds: oldProps,
           output: tracker[fqn].output,
+          operation: "update",
         })
         .pipe(
           instrumentLifecycle(
@@ -1900,6 +1933,7 @@ const collectGarbage = Effect.fn(function* (
                   props,
                   output: undefined,
                   interrupted: true,
+                  requireIdentity: interruptedDeletion,
                   message:
                     `Cannot delete recovered resource '${fqn}' (${resourceType}): ` +
                     "the cloud resource exists but ownership cannot be proven. " +
@@ -1980,7 +2014,7 @@ const collectGarbage = Effect.fn(function* (
                   message: `Cannot delete resource '${fqn}' because persisted deleting props are unavailable`,
                 });
               }
-              const observed = interruptedDeletion
+              const observed = provider.read
                 ? yield* revalidateBeforeDelete({
                     provider,
                     resourceAdopt: isDeleteNode(node)
@@ -1993,6 +2027,7 @@ const collectGarbage = Effect.fn(function* (
                     props,
                     output: attr,
                     interrupted: interruptedDeletion,
+                    requireIdentity: interruptedDeletion,
                     message:
                       `Cannot delete resource '${fqn}' (${resourceType}): ` +
                       "the cloud resource exists but ownership cannot be proven. " +

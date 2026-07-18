@@ -258,10 +258,19 @@ it.effect("creates and returns an observed VPC flow log", () => {
           "alchemy::stack": "test-stack",
           "alchemy::stage": "test",
           "alchemy::id": "FlowLog",
+          "alchemy::instance-id": "instance-1",
           Name: "test-flow-log",
         },
       });
       expect(operations).toEqual([
+        {
+          name: "describeFlowLogs",
+          input: {
+            Filter: [{ Name: "resource-id", Values: ["vpc-123"] }],
+            MaxResults: 1000,
+            NextToken: undefined,
+          },
+        },
         {
           name: "describeFlowLogs",
           input: {
@@ -293,6 +302,7 @@ it.effect("creates and returns an observed VPC flow log", () => {
                   { Key: "alchemy::stack", Value: "test-stack" },
                   { Key: "alchemy::stage", Value: "test" },
                   { Key: "alchemy::id", Value: "FlowLog" },
+                  { Key: "alchemy::instance-id", Value: "instance-1" },
                 ],
               },
             ],
@@ -344,8 +354,9 @@ it.effect(
           fqn: "FlowLog",
           instanceId: "instance-1",
           news: props,
-          olds: undefined,
+          olds: props,
           output: read,
+          operation: "adopt",
           session,
           bindings: [],
         });
@@ -354,6 +365,7 @@ it.effect(
           "alchemy::stack": "test-stack",
           "alchemy::stage": "test",
           "alchemy::id": "FlowLog",
+          "alchemy::instance-id": "instance-1",
           Name: "test-flow-log",
         });
         expect(operations.map(({ name }) => name)).toEqual([
@@ -388,7 +400,10 @@ it.effect("refuses an unapproved foreign collision", () => {
         .pipe(Effect.flip);
 
       expect(error._tag).toBe("VpcFlowLogConflict");
-      expect(operations.map(({ name }) => name)).toEqual(["describeFlowLogs"]);
+      expect(operations.map(({ name }) => name)).toEqual([
+        "describeFlowLogs",
+        "describeFlowLogs",
+      ]);
     }),
   );
 });
@@ -868,10 +883,7 @@ it.effect("lists every flow log across every page", () => {
     Effect.gen(function* () {
       const listed = yield* provider.list();
 
-      expect(listed.map(({ flowLogId }) => flowLogId)).toEqual([
-        "fl-a-foreign",
-        "fl-z-owned",
-      ]);
+      expect(listed.map(({ flowLogId }) => flowLogId)).toEqual(["fl-z-owned"]);
       expect(operations.map(({ name }) => name)).toEqual([
         "describeFlowLogs",
         "describeFlowLogs",
@@ -968,8 +980,12 @@ it.effect(
         });
 
         expect(replacement.flowLogId).toBe("fl-1");
+        expect(replacement.tags["alchemy::instance-id"]).toBe(
+          "replacement-instance",
+        );
         expect([...flowLogs.keys()].sort()).toEqual(["fl-1", "fl-existing"]);
         expect(operations.map(({ name }) => name)).toEqual([
+          "describeFlowLogs",
           "describeFlowLogs",
           "createFlowLogs",
           "describeFlowLogs",
@@ -978,6 +994,77 @@ it.effect(
     );
   },
 );
+
+it.effect(
+  "fails closed when replacement recovery has no generation tag",
+  () => {
+    const { client } = makeClient([
+      matchingFlowLog({
+        Tags: [
+          { Key: "alchemy::stack", Value: "test-stack" },
+          { Key: "alchemy::stage", Value: "test" },
+          { Key: "alchemy::id", Value: "FlowLog" },
+        ],
+      }),
+    ]);
+    return withProvider(client, (provider) =>
+      Effect.gen(function* () {
+        const error = yield* provider.read!({
+          id: "FlowLog",
+          fqn: "FlowLog",
+          instanceId: "replacement-instance",
+          olds: props,
+          output: undefined,
+          recovery: true,
+        }).pipe(Effect.flip);
+        expect(error._tag).toBe("ReadIdentityUnavailable");
+      }),
+    );
+  },
+);
+
+it.effect("marks a changed recorded generation unowned during recovery", () => {
+  const { client } = makeClient([
+    matchingFlowLog({
+      Tags: [
+        { Key: "alchemy::stack", Value: "test-stack" },
+        { Key: "alchemy::stage", Value: "test" },
+        { Key: "alchemy::id", Value: "FlowLog" },
+        { Key: "alchemy::instance-id", Value: "other-instance" },
+      ],
+    }),
+  ]);
+  return withProvider(client, (provider) =>
+    Effect.gen(function* () {
+      const output = yield* provider.read!({
+        id: "FlowLog",
+        fqn: "FlowLog",
+        instanceId: "instance-1",
+        olds: props,
+        output: {
+          flowLogId: "fl-existing",
+          flowLogArn:
+            "arn:aws:ec2:eu-south-1:123456789012:vpc-flow-log/fl-existing",
+          resourceId: props.resourceId,
+          resourceType: props.resourceType,
+          trafficType: props.trafficType,
+          logDestinationType: props.logDestinationType,
+          logDestinationArn: props.logDestinationArn,
+          deliverLogsPermissionArn: props.deliverLogsPermissionArn,
+          maxAggregationInterval: 60,
+          tags: {
+            "alchemy::stack": "test-stack",
+            "alchemy::stage": "test",
+            "alchemy::id": "FlowLog",
+            "alchemy::instance-id": "instance-1",
+          },
+        },
+        recovery: true,
+      });
+      expect(Unowned.is(output)).toBe(true);
+    }),
+  );
+});
 
 it.effect("prevents user tags from overriding ownership tags", () => {
   const { client } = makeClient();
@@ -1005,6 +1092,7 @@ it.effect("prevents user tags from overriding ownership tags", () => {
         "alchemy::stack": "test-stack",
         "alchemy::stage": "test",
         "alchemy::id": "FlowLog",
+        "alchemy::instance-id": "instance-1",
       });
     }),
   );
@@ -1239,6 +1327,7 @@ it.effect("recovers an owned FlowLogAlreadyExists create race", () => {
       { Key: "alchemy::stack", Value: "test-stack" },
       { Key: "alchemy::stage", Value: "test" },
       { Key: "alchemy::id", Value: "FlowLog" },
+      { Key: "alchemy::instance-id", Value: "instance-1" },
     ],
   });
   const { client, operations } = makeClient([], {
@@ -1268,6 +1357,7 @@ it.effect("recovers an owned FlowLogAlreadyExists create race", () => {
 
       expect(output.flowLogId).toBe("fl-raced");
       expect(operations.map(({ name }) => name)).toEqual([
+        "describeFlowLogs",
         "describeFlowLogs",
         "createFlowLogs",
         "describeFlowLogs",
@@ -1376,27 +1466,9 @@ it.effect(
     return withProvider(client, (provider) =>
       Effect.gen(function* () {
         const listed = yield* provider.list();
-        const foreign = listed.find(
-          ({ flowLogId }) => flowLogId === "fl-foreign",
-        )!;
         const owned = listed.find(({ flowLogId }) => flowLogId === "fl-owned")!;
+        expect(listed.map(({ flowLogId }) => flowLogId)).toEqual(["fl-owned"]);
         operations.length = 0;
-
-        const error = yield* provider
-          .delete({
-            id: foreign.flowLogId,
-            fqn: foreign.flowLogId,
-            instanceId: "",
-            olds: props,
-            output: foreign,
-            session,
-            bindings: [],
-          })
-          .pipe(Effect.flip);
-        expect(error._tag).toBe("VpcFlowLogOwnershipMismatch");
-        expect(operations).not.toContainEqual(
-          expect.objectContaining({ name: "deleteFlowLogs" }),
-        );
 
         yield* provider.delete({
           id: owned.flowLogId,

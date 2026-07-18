@@ -192,8 +192,9 @@ it.live("adopts owned listeners and rejects foreign port collisions", () => {
       return yield* provider.reconcile({
         ...lifecycleInput,
         news: props,
-        olds: undefined,
+        olds: props,
         output: foreignOutput,
+        operation: "adopt",
         session: testSession,
       });
     }).pipe(
@@ -351,6 +352,39 @@ it.live("repairs observed listener, HSTS, and tag drift", () => {
     expect(mock.calls.map(({ operation }) => operation)).toContain("AddTags");
     expect(mock.calls.map(({ operation }) => operation)).toContain(
       "RemoveTags",
+    );
+  }).pipe(
+    Effect.provide(ListenerProvider(mock.client)),
+    provideAwsLifecycle("eu-south-1"),
+  );
+});
+
+it.effect("migrates verified legacy listener state before mutation", () => {
+  const arn = makeListenerArn("legacy-seeded");
+  const mock = makeListenerClient([
+    listenerState(arn, {
+      listener: {
+        ...listenerState(arn).listener,
+        SslPolicy: "ELBSecurityPolicy-2016-08",
+      },
+      tags: {},
+    }),
+  ]);
+  return Effect.gen(function* () {
+    const provider = yield* Provider.findProvider(Listener);
+    const output = yield* provider.reconcile({
+      ...lifecycleInput,
+      news: props,
+      olds: props,
+      output: { ...listenerOutput(arn), tags: {} },
+      operation: "recover",
+      session: testSession,
+    });
+
+    expect(output.tags).toEqual(ownedTags);
+    const operations = mock.calls.map(({ operation }) => operation);
+    expect(operations.indexOf("AddTags")).toBeLessThan(
+      operations.indexOf("ModifyListener"),
     );
   }).pipe(
     Effect.provide(ListenerProvider(mock.client)),

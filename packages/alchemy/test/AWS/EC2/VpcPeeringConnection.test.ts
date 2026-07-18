@@ -388,10 +388,29 @@ describe("AWS.EC2.VpcPeeringConnection", () => {
         ...common,
         news: { ...props, autoAccept: true },
       });
+      const pendingDiff = yield* diff({
+        ...common,
+        news: props,
+        output: {
+          ...outputFor(makeConnection()),
+          status: "pending",
+          statusCode: "pending-acceptance",
+        },
+      });
+      const optionDriftDiff = yield* diff({
+        ...common,
+        news: props,
+        output: {
+          ...outputFor(makeConnection()),
+          requesterOptions: { allowDnsResolutionFromRemoteVpc: true },
+        },
+      });
 
       expect(requesterDiff).toEqual({ action: "replace" });
       expect(accepterDiff).toEqual({ action: "replace" });
       expect(mutableDiff).toBeUndefined();
+      expect(pendingDiff).toEqual({ action: "update" });
+      expect(optionDriftDiff).toEqual({ action: "update" });
     }).pipe(
       Effect.provide(
         VpcPeeringConnectionProviderWithClients({ client: unusedClients }),

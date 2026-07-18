@@ -32,6 +32,7 @@ const parseIpv6Side = (side: string): number[] | undefined => {
 const parseIpv6 = (address: string): bigint | undefined => {
   const halves = address.split("::");
   if (halves.length > 2) return undefined;
+  if (halves.length === 2 && halves[0]?.includes(".")) return undefined;
   const left = parseIpv6Side(halves[0] ?? "");
   const right = parseIpv6Side(halves[1] ?? "");
   if (!left || !right) return undefined;

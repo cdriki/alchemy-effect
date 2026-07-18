@@ -472,6 +472,20 @@ const makeVpcPeeringConnectionProvider = <ClientR, ScopeR>(options: {
           ) {
             return { action: "replace" } satisfies Diff;
           }
+          if (
+            output?.status === "pending" ||
+            output?.statusCode === "pending-acceptance" ||
+            optionAttributesChanged(
+              output?.requesterOptions,
+              news.requesterOptions,
+            ) ||
+            optionAttributesChanged(
+              output?.accepterOptions,
+              news.accepterOptions,
+            )
+          ) {
+            return { action: "update" } satisfies Diff;
+          }
         }),
         read: Effect.fn(function* ({ id, olds, output }) {
           const requesterClient = yield* resolveClient(olds.requester);
@@ -644,6 +658,19 @@ const makeVpcPeeringConnectionProvider = <ClientR, ScopeR>(options: {
           }
 
           const connectionId = yield* getConnectionId(observed);
+          const revalidateOwned = Effect.fn(function* () {
+            const current = yield* describeById(requesterClient, connectionId);
+            if (
+              !current ||
+              !hasExactIdentity(current, news) ||
+              !hasTags(internalTags, ownedTags(current.Tags))
+            ) {
+              return yield* new VpcPeeringConnectionForeign({
+                vpcPeeringConnectionId: connectionId,
+              });
+            }
+            return current;
+          });
           const observedTags = tagsToRecord(observed.Tags);
           const { removed, upsert } = diffTags(observedTags, desiredTags);
           if (removed.length > 0) {
@@ -715,6 +742,7 @@ const makeVpcPeeringConnectionProvider = <ClientR, ScopeR>(options: {
                 requesterOptions,
               )
             ) {
+              observed = yield* revalidateOwned();
               yield* requesterClient.modifyVpcPeeringConnectionOptions({
                 VpcPeeringConnectionId: connectionId,
                 RequesterPeeringConnectionOptions:
@@ -729,6 +757,7 @@ const makeVpcPeeringConnectionProvider = <ClientR, ScopeR>(options: {
                 accepterOptions,
               )
             ) {
+              observed = yield* revalidateOwned();
               const accepterClient = yield* resolveClient(news.accepter);
               yield* accepterClient.modifyVpcPeeringConnectionOptions({
                 VpcPeeringConnectionId: connectionId,
@@ -738,8 +767,7 @@ const makeVpcPeeringConnectionProvider = <ClientR, ScopeR>(options: {
             }
           }
 
-          const final =
-            (yield* describeById(requesterClient, connectionId)) ?? observed;
+          const final = yield* revalidateOwned();
           if (!hasExactIdentity(final, news)) {
             return yield* new VpcPeeringConnectionIdentityDrift({
               vpcPeeringConnectionId: connectionId,
@@ -1054,6 +1082,13 @@ const optionChanged = (
   desired: VpcPeeringConnectionOptions | undefined,
 ): boolean =>
   (observed?.AllowDnsResolutionFromRemoteVpc ?? false) !==
+  (desired?.allowDnsResolutionFromRemoteVpc ?? false);
+
+const optionAttributesChanged = (
+  observed: VpcPeeringConnectionOptions | undefined,
+  desired: VpcPeeringConnectionOptions | undefined,
+): boolean =>
+  (observed?.allowDnsResolutionFromRemoteVpc ?? false) !==
   (desired?.allowDnsResolutionFromRemoteVpc ?? false);
 
 const toAttributes = Effect.fn(function* (

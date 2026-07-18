@@ -261,10 +261,11 @@ export interface ProviderService<
    * - `output === undefined` and `olds === undefined` — first reconciliation
    *   for this logical resource. Treat as a create. Must remain idempotent
    *   because state persistence can fail after a successful API call.
-   * - `output !== undefined` and `olds === undefined` — engine adopted an
-   *   existing cloud resource (via {@link read}). The provider has never
-   *   written this resource through Alchemy before, so cannot rely on prior
-   *   props as a baseline.
+   * - `operation === "adopt"` — engine adopted an existing cloud resource
+   *   via {@link read}. `olds` is defined because planning needs a baseline;
+   *   providers must use `operation`, not `olds === undefined`, to authorize
+   *   plan-approved takeover.
+   * - `operation === "recover"` — an interrupted lifecycle is being resumed.
    * - `output !== undefined` and `olds !== undefined` — standard update
    *   path with a known prior state.
    *
@@ -283,6 +284,7 @@ export interface ProviderService<
     news: Props<Res>;
     olds: Props<Res> | undefined;
     output: Res["Attributes"] | undefined;
+    operation?: "create" | "update" | "adopt" | "recover";
     session: ScopedPlanStatusSession;
     bindings: BindingData<Res>;
   }): Effect.Effect<Res["Attributes"], any, ReconcileReq>;

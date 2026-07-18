@@ -150,6 +150,7 @@ export interface BaseNode<
   provider: ProviderService<R>;
   downstream: string[];
   bindings: BindingNode<R["Binding"]>[];
+  reconcileOperation?: "adopt" | "recover";
 }
 
 export interface Create<
@@ -827,6 +828,7 @@ export const make = <A>(
             // not-yet-created upstreams cannot themselves be pre-existing
             // — there's nothing to adopt.
             let forceUpdateAfterAdoption = false;
+            let reconcileOperation: "adopt" | "recover" | undefined;
             if (oldState === undefined && provider.read && isResolved(news)) {
               const adoptInstanceId = yield* generateInstanceId();
               const readResult = yield* provider
@@ -872,6 +874,7 @@ export const make = <A>(
                 // https://github.com/alchemy-run/alchemy/issues/793.
                 oldState = adoptedState;
                 forceUpdateAfterAdoption = true;
+                reconcileOperation = "adopt";
               }
             }
 
@@ -1021,6 +1024,7 @@ export const make = <A>(
                       attr: acceptedAttempted.attributes,
                     };
                     forceUpdateAfterAdoption = true;
+                    reconcileOperation = "recover";
                   }
                 }
               } else {
@@ -1055,6 +1059,7 @@ export const make = <A>(
                     attr: acceptedTarget.attributes,
                   };
                   forceUpdateAfterAdoption = true;
+                  reconcileOperation = "recover";
                 }
               }
             }
@@ -1111,7 +1116,8 @@ export const make = <A>(
                   fqn,
                   instanceId: deletingGeneration.instanceId,
                   olds: deletingProps,
-                  output: undefined,
+                  output: deletingGeneration.attr,
+                  recovery: true,
                 })
                 .pipe(providePlanScope(fqn, deletingGeneration.instanceId));
               if (observed !== undefined && !isStateAttributes(observed)) {
@@ -1333,6 +1339,7 @@ export const make = <A>(
                   action: "replace",
                   props: news,
                   deleteFirst: diff.deleteFirst ?? false,
+                  reconcileOperation: "adopt",
                   state: {
                     status: "replacing",
                     fqn,
@@ -1392,6 +1399,7 @@ export const make = <A>(
                   action: "update",
                   props: news,
                   state: currentState,
+                  reconcileOperation: "recover",
                 });
               } else {
                 // we started to update a resource but now believe we should replace it
@@ -1479,6 +1487,7 @@ export const make = <A>(
                 action: "update",
                 props: news,
                 state: currentState,
+                reconcileOperation,
               });
             } else if (diff.action === "replace") {
               return Node<Replace>({
@@ -1713,7 +1722,7 @@ export const make = <A>(
                     fqn,
                     instanceId: deletingGeneration.instanceId,
                     olds: deletingGeneration.props,
-                    output: undefined,
+                    output: deletingGeneration.attr,
                     recovery: true,
                   })
                   .pipe(providePlanScope(fqn, deletingGeneration.instanceId));
@@ -1766,10 +1775,7 @@ export const make = <A>(
                       // A deleting-state snapshot no longer proves ownership:
                       // deletion may have succeeded before state persistence,
                       // followed by a foreign recreation at the same identity.
-                      output:
-                        readState.status === "deleting"
-                          ? undefined
-                          : readState.attr,
+                      output: readState.attr,
                       recovery: true,
                     })
                     .pipe(providePlanScope(fqn, readState.instanceId));

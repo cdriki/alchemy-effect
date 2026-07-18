@@ -13,7 +13,6 @@ import { isResolved } from "../../Diff.ts";
 import * as Provider from "../../Provider.ts";
 import { Resource } from "../../Resource.ts";
 import type { Providers } from "../Providers.ts";
-import type { RouteTableId } from "./RouteTable.ts";
 import type { VpcPeeringConnectionId } from "./VpcPeeringConnection.ts";
 import { cidrEquals } from "./Cidr.ts";
 
@@ -22,7 +21,7 @@ export interface RouteProps {
    * The ID of the route table where the route will be added.
    * Required.
    */
-  routeTableId: RouteTableId;
+  routeTableId: string;
 
   /**
    * The IPv4 CIDR block used for the destination match.
@@ -112,7 +111,7 @@ export interface Route extends Resource<
     /**
      * The ID of the route table that contains this route.
      */
-    routeTableId: RouteTableId;
+    routeTableId: string;
     /**
      * The IPv4 CIDR block used for the destination match.
      */
@@ -699,7 +698,7 @@ const routeTargetMatchesAttributes = (
   route.CoreNetworkArn === attrs.coreNetworkArn;
 
 const routeToAttributes = (
-  routeTableId: RouteTableId,
+  routeTableId: string,
   route: EC2.Route,
 ): Route["Attributes"] => ({
   routeTableId,
@@ -722,7 +721,7 @@ const routeToAttributes = (
   coreNetworkArn: route.CoreNetworkArn,
 });
 
-const isRouteTableId = (value: string): value is RouteTableId =>
+const isRouteTableId = (value: string): boolean =>
   /^rtb-[A-Za-z0-9]+$/.test(value);
 
 const toVpcPeeringConnectionId = (

@@ -4,6 +4,7 @@ import {
   CertificateValidationRecordConflict,
   type CertificateRoute53Client,
   type CertificateProps,
+  waitForRoute53Change,
 } from "@/AWS/ACM/Certificate.ts";
 import { Unowned } from "@/AdoptPolicy.ts";
 import * as Provider from "@/Provider.ts";
@@ -42,12 +43,15 @@ const makeValidationRoute53Client = (
     raceRecord?: route53.ResourceRecordSet;
     onList?: () => void;
     onCreate?: () => void;
+    noSuchChangeOnce?: boolean;
+    pendingChange?: boolean;
   } = {},
 ) => {
   const records = structuredClone(initial);
   const calls: Array<{ operation: string; input: unknown }> = [];
   let raceRecord = options.raceRecord;
-  const client: CertificateRoute53Client = {
+  let noSuchChange = options.noSuchChangeOnce === true;
+  const client = {
     listResourceRecordSets: (input) =>
       Effect.sync(() => {
         calls.push({ operation: "ListResourceRecordSets", input });
@@ -86,17 +90,23 @@ const makeValidationRoute53Client = (
         };
       }),
     getChange: (input) =>
-      Effect.sync(() => {
+      Effect.suspend(() => {
         calls.push({ operation: "GetChange", input });
-        return {
+        if (noSuchChange) {
+          noSuchChange = false;
+          return Effect.fail(
+            new route53.NoSuchChange({ message: "not visible" }),
+          );
+        }
+        return Effect.succeed({
           ChangeInfo: {
             Id: input.Id,
-            Status: "INSYNC",
+            Status: options.pendingChange ? "PENDING" : "INSYNC",
             SubmittedAt: new Date(0),
           },
-        };
+        });
       }),
-  };
+  } satisfies CertificateRoute53Client;
   return { calls, client, records };
 };
 
@@ -505,8 +515,9 @@ it.live("reports a foreign matching certificate as unowned", () => {
     const adopted = yield* provider.reconcile({
       ...lifecycleInput,
       news: props,
-      olds: undefined,
+      olds: props,
       output: output!,
+      operation: "adopt",
       session: testSession,
     });
     expect(adopted.tags).toEqual({
@@ -833,6 +844,74 @@ it.live("recovers attr-less legacy certificates from us-east-1", () => {
   }).pipe(
     Effect.provide(CertificateProvider(mock.client)),
     provideAwsLifecycle("eu-south-1"),
+  );
+});
+
+it.effect("reads attr-less legacy certificates from us-east-1", () => {
+  const arn = "arn:aws:acm:us-east-1:123456789012:certificate/legacy-read";
+  const mock = makeCertificateClient([
+    {
+      detail: {
+        CertificateArn: arn,
+        DomainName: props.domainName,
+        SubjectAlternativeNames: props.subjectAlternativeNames,
+        Status: "ISSUED",
+      },
+      tags: {
+        "alchemy::stack": "tls-ingress-test",
+        "alchemy::stage": "test",
+        "alchemy::id": "ApiCertificate",
+      },
+    },
+  ]);
+  return Effect.gen(function* () {
+    const provider = yield* Provider.findProvider(Certificate);
+    const output = yield* provider.read!({
+      ...lifecycleInput,
+      olds: props,
+      output: undefined,
+      recovery: true,
+    });
+    expect(output).toMatchObject({ certificateArn: arn, region: "us-east-1" });
+  }).pipe(
+    Effect.provide(CertificateProvider(mock.client)),
+    provideAwsLifecycle("eu-south-1"),
+  );
+});
+
+it.effect("retries an eventually consistent Route53 change", () => {
+  const route53Client = makeValidationRoute53Client([], {
+    noSuchChangeOnce: true,
+  });
+  return waitForRoute53Change(
+    "/change/C1",
+    route53Client.client,
+    "0 millis",
+  ).pipe(
+    Effect.map((change) => {
+      expect(change.Status).toBe("INSYNC");
+      expect(route53Client.calls).toHaveLength(2);
+    }),
+  );
+});
+
+it.effect("caps Route53 change polling at ten observations", () => {
+  const route53Client = makeValidationRoute53Client([], {
+    pendingChange: true,
+  });
+  return waitForRoute53Change(
+    "/change/C1",
+    route53Client.client,
+    "0 millis",
+  ).pipe(
+    Effect.flip,
+    Effect.map((error) => {
+      expect(error).toMatchObject({
+        _tag: "CertificateRoute53ChangeTimeout",
+        observations: 10,
+      });
+      expect(route53Client.calls).toHaveLength(10);
+    }),
   );
 });
 

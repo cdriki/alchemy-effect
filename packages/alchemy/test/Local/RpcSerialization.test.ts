@@ -178,6 +178,26 @@ describe("Local.RpcSerialization", () => {
         expect(exit).toEqual({
           _tag: "Success",
           result: { _tag: "Owned", value: 42 },
+          value: 42,
+          ownershipVersion: 1,
+        });
+      }),
+    );
+
+    it.effect("fails legacy clients closed for Unowned successes", () =>
+      Effect.gen(function* () {
+        const handlers = {
+          read: () => Effect.succeed(Unowned({ id: "foreign" })),
+        };
+        const wrapped = wrapRpcHandlers(handlers);
+        const exit = yield* Effect.promise(() => wrapped.read([]));
+        expect(exit).toEqual({
+          _tag: "OwnershipRequired",
+          result: {
+            _tag: "Unowned",
+            attributes: { id: "foreign" },
+          },
+          ownershipVersion: 1,
         });
         expect("value" in exit).toBe(false);
       }),

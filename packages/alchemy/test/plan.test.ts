@@ -2952,6 +2952,7 @@ describe("engine-level adoption", () => {
       // (owned) attrs, the cloud resource may carry drift the engine
       // can't detect from `props` alone.
       expect(plan.resources.Adopted!.action).toBe("update");
+      expect(plan.resources.Adopted!.reconcileOperation).toBe("adopt");
 
       // Planning no longer persists the adopted state (issue #793): it rides
       // on the plan node and is only committed to the store at apply time.
@@ -2988,6 +2989,7 @@ describe("engine-level adoption", () => {
       // logical id (a plain noop would leave the resource looking
       // foreign-owned to subsequent deploys).
       expect(plan.resources.Adopted!.action).toBe("update");
+      expect(plan.resources.Adopted!.reconcileOperation).toBe("adopt");
 
       // The adopted state rides on the plan node, not the store (issue #793).
       const node = plan.resources.Adopted!;

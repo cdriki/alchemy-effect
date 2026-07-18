@@ -704,7 +704,7 @@ export const RecordProvider = (
               options.changePollInterval ?? "2 seconds",
             ),
             until: (status) => status === "INSYNC",
-            times: options.changePollAttempts ?? 60,
+            times: Math.min(options.changePollAttempts ?? 9, 9),
           }),
         );
         if (status !== "INSYNC") {
@@ -1025,6 +1025,9 @@ export const RecordProvider = (
           }
 
           const attrs = toAttrs(recordSet, hostedZoneId);
+          if (recovery && output !== undefined) {
+            return Unowned(attrs);
+          }
           if (output === undefined) {
             const desired = toRecordSet(olds);
             if (!sameRecordSet(recordSet, desired)) {

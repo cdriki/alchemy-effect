@@ -343,12 +343,10 @@ export const CertificateProvider = (
             while: (error) =>
               error instanceof Error &&
               error.message === "CertificateValidationRecordPending",
-            schedule: Schedule.max([
-              Schedule.fixed(
-                options.validationRecordPollInterval ?? "5 seconds",
-              ),
-              Schedule.recurs(9),
-            ]),
+            schedule: Schedule.fixed(
+              options.validationRecordPollInterval ?? "5 seconds",
+            ),
+            times: 9,
           }),
         );
       });
@@ -378,10 +376,10 @@ export const CertificateProvider = (
             while: (error) =>
               error instanceof Error &&
               error.message === "CertificatePendingValidation",
-            schedule: Schedule.max([
-              Schedule.fixed(options.issuancePollInterval ?? "6 seconds"),
-              Schedule.recurs(9),
-            ]),
+            schedule: Schedule.fixed(
+              options.issuancePollInterval ?? "6 seconds",
+            ),
+            times: 9,
           }),
         );
       });
@@ -693,25 +691,47 @@ export const CertificateProvider = (
           }
         }),
         read: Effect.fn(function* ({ id, olds, output }) {
-          const region = yield* resolveCertificateRegion(olds, output);
+          const ambientRegion = yield* currentRegion;
+          let region = yield* resolveCertificateRegion(olds, output);
           // `olds.domainName` may be `undefined` when a `creating` row was
           // persisted before upstream Outputs resolved — without a domain
           // there is nothing to search for, so report "not found" and let
           // the engine re-drive the create (reconcile finds any managed
           // certificate by tags before requesting a new one).
-          const found = output?.certificateArn
-            ? yield* describeCertificate(output.certificateArn, region).pipe(
-                Effect.flatMap((detail) =>
-                  detail?.CertificateArn
-                    ? listCertificateTags(detail.CertificateArn, region).pipe(
-                        Effect.map((tags) => ({ detail, tags })),
-                      )
-                    : Effect.succeed(undefined),
-                ),
-              )
-            : olds?.domainName !== undefined
-              ? yield* findCertificate(id, olds, region)
-              : undefined;
+          let found:
+            | {
+                detail: acm.CertificateDetail;
+                tags: Record<string, string>;
+              }
+            | undefined;
+          for (const candidateRegion of candidateCertificateRegions(
+            ambientRegion,
+            olds,
+            output,
+          )) {
+            const candidate = output?.certificateArn
+              ? yield* describeCertificate(
+                  output.certificateArn,
+                  candidateRegion,
+                ).pipe(
+                  Effect.flatMap((detail) =>
+                    detail?.CertificateArn
+                      ? listCertificateTags(
+                          detail.CertificateArn,
+                          candidateRegion,
+                        ).pipe(Effect.map((tags) => ({ detail, tags })))
+                      : Effect.succeed(undefined),
+                  ),
+                )
+              : olds?.domainName !== undefined
+                ? yield* findCertificate(id, olds, candidateRegion)
+                : undefined;
+            if (candidate !== undefined) {
+              found = candidate;
+              region = candidateRegion;
+              break;
+            }
+          }
 
           if (!found?.detail.CertificateArn) {
             return undefined;
@@ -731,16 +751,15 @@ export const CertificateProvider = (
           id,
           instanceId,
           news,
-          olds,
           output,
+          operation,
           session,
         }) {
           const ambientRegion = yield* currentRegion;
           let region = yield* resolveCertificateRegion(news, output);
           const internalTags = yield* createInternalTags(id);
           const desiredTags = { ...news.tags, ...internalTags };
-          const adoption =
-            output?.certificateArn !== undefined && olds === undefined;
+          const adoption = operation === "adopt";
 
           // Observe — find the live certificate. Domain + SAN combo plus
           // alchemy-owned tags identify a certificate uniquely; if we have
@@ -930,10 +949,8 @@ export const CertificateProvider = (
               .pipe(
                 Effect.retry({
                   while: (e) => e._tag === "ConflictException",
-                  schedule: Schedule.max([
-                    Schedule.fixed("2 seconds"),
-                    Schedule.recurs(15),
-                  ]),
+                  schedule: Schedule.fixed("2 seconds"),
+                  times: 9,
                 }),
                 Effect.catchTag("ResourceNotFoundException", () => Effect.void),
               ),
@@ -945,31 +962,56 @@ export const CertificateProvider = (
   );
 
 /** @internal */
-export const waitForRoute53Change = Effect.fn(function* (
+export const waitForRoute53Change = <R = never>(
   changeId: string,
-  client: CertificateRoute53Client = route53,
-) {
-  return yield* client
-    .getChange({
-      Id: changeId.replace(/^\/change\//, ""),
-    })
-    .pipe(
-      Effect.map((response) => response.ChangeInfo),
-      Effect.flatMap((changeInfo) =>
-        changeInfo.Status === "INSYNC"
-          ? Effect.succeed(changeInfo)
-          : Effect.fail(new Error("Route53ChangePending")),
-      ),
-      Effect.retry({
-        while: (error) =>
-          error instanceof Error && error.message === "Route53ChangePending",
-        schedule: Schedule.max([
-          Schedule.fixed("2 seconds"),
-          Schedule.recurs(60),
-        ]),
+  client: {
+    getChange: (
+      input: route53.GetChangeRequest,
+    ) => Effect.Effect<route53.GetChangeResponse, route53.GetChangeError, R>;
+  } = route53 as unknown as {
+    getChange: (
+      input: route53.GetChangeRequest,
+    ) => Effect.Effect<route53.GetChangeResponse, route53.GetChangeError, R>;
+  },
+  pollInterval: Duration.Input = "2 seconds",
+): Effect.Effect<
+  route53.ChangeInfo,
+  route53.GetChangeError | CertificateRoute53ChangeTimeout,
+  R
+> => {
+  const normalizedChangeId = changeId.replace(/^\/change\//, "");
+  const observe = (
+    attempt: number,
+  ): Effect.Effect<
+    route53.GetChangeResponse,
+    route53.GetChangeError | CertificateRoute53ChangeTimeout,
+    R
+  > =>
+    client.getChange({ Id: normalizedChangeId }).pipe(
+      Effect.catchTag("NoSuchChange", () => Effect.succeed(undefined)),
+      Effect.flatMap((response) => {
+        if (response?.ChangeInfo.Status === "INSYNC") {
+          return Effect.succeed(response);
+        }
+        if (attempt >= 10) {
+          return Effect.fail(
+            new CertificateRoute53ChangeTimeout({
+              changeId: normalizedChangeId,
+              observations: attempt,
+            }),
+          );
+        }
+        return Effect.sleep(pollInterval).pipe(
+          Effect.flatMap(() => Effect.suspend(() => observe(attempt + 1))),
+        );
       }),
     );
-});
+  return observe(1).pipe(Effect.map((response) => response.ChangeInfo));
+};
+
+export class CertificateRoute53ChangeTimeout extends Data.TaggedError(
+  "CertificateRoute53ChangeTimeout",
+)<{ changeId: string; observations: number }> {}
 
 const defaultValidationMethod = "DNS" as const;
 const allKeyAlgorithms: acm.KeyAlgorithm[] = [

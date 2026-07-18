@@ -430,15 +430,23 @@ export const ListenerProvider = (client: ListenerClient = elbv2) =>
         ),
       );
     }),
-    reconcile: Effect.fn(function* ({ id, news, olds, output, session }) {
+    reconcile: Effect.fn(function* ({
+      id,
+      news,
+      olds,
+      output,
+      operation,
+      session,
+    }) {
       const loadBalancerArn = news.loadBalancerArn as LoadBalancerArn;
       const desiredProtocol = news.protocol ?? "HTTP";
       const defaultActions = desiredDefaultActions(news);
       const certs = desiredCertificates(news);
       const mutualAuthentication = desiredMutualAuth(news);
+      const internalTags = yield* createInternalTags(id);
       const desiredTags = {
         ...news.tags,
-        ...(yield* createInternalTags(id)),
+        ...internalTags,
       };
       const desiredAttributes = {
         ...responseHeadersToAttributes(news.responseHeaders),
@@ -458,12 +466,30 @@ export const ListenerProvider = (client: ListenerClient = elbv2) =>
         loadBalancerArn,
         port: news.port,
       });
-      const adoption = output?.listenerArn !== undefined && olds === undefined;
+      const adoption = operation === "adopt";
+      let createdByAlchemy = false;
       if (listener && !adoption) {
         const tags = yield* readListenerTags(client, listener.ListenerArn);
         if (!(yield* hasAlchemyTags(id, tags))) {
-          return yield* listenerOwnershipError(id, listener.ListenerArn);
+          const legacySeed =
+            output !== undefined &&
+            ownershipTags(output.tags) === undefined &&
+            listenerMatchesOutput(listener, output);
+          if (!legacySeed) {
+            return yield* listenerOwnershipError(id, listener.ListenerArn);
+          }
+          yield* client.addTags({
+            ResourceArns: [listener.ListenerArn],
+            Tags: createTagsList(internalTags),
+          });
         }
+      }
+
+      if (listener && adoption) {
+        yield* client.addTags({
+          ResourceArns: [listener.ListenerArn],
+          Tags: createTagsList(internalTags),
+        });
       }
 
       // Ensure — create if missing. CreateListener is idempotent; a duplicate
@@ -504,6 +530,7 @@ export const ListenerProvider = (client: ListenerClient = elbv2) =>
             ),
           );
         listener = yield* requireListenerArn(created, "CreateListener");
+        createdByAlchemy = true;
       } else if (
         writeOnlyActionChanged(olds, news) ||
         listenerConfigurationChanged(listener, {
@@ -516,6 +543,11 @@ export const ListenerProvider = (client: ListenerClient = elbv2) =>
           defaultActions,
         })
       ) {
+        listener = yield* requireOwnedListener(
+          client,
+          id,
+          listener.ListenerArn,
+        );
         const modified = yield* client.modifyListener({
           ListenerArn: listener.ListenerArn,
           Port: news.port,
@@ -556,12 +588,18 @@ export const ListenerProvider = (client: ListenerClient = elbv2) =>
         );
         const toRemove = observedSni.filter((arn) => !desiredSni.has(arn));
         if (toAdd.length > 0) {
+          if (!createdByAlchemy) {
+            yield* requireOwnedListener(client, id, listenerArn);
+          }
           yield* client.addListenerCertificates({
             ListenerArn: listenerArn,
             Certificates: toAdd.map((CertificateArn) => ({ CertificateArn })),
           });
         }
         if (toRemove.length > 0) {
+          if (!createdByAlchemy) {
+            yield* requireOwnedListener(client, id, listenerArn);
+          }
           yield* client.removeListenerCertificates({
             ListenerArn: listenerArn,
             Certificates: toRemove.map((CertificateArn) => ({
@@ -592,6 +630,9 @@ export const ListenerProvider = (client: ListenerClient = elbv2) =>
       ];
       let finalAttributes = observedAttributes;
       if (changedAttributes.length > 0) {
+        if (!createdByAlchemy) {
+          yield* requireOwnedListener(client, id, listenerArn);
+        }
         yield* client.modifyListenerAttributes({
           ListenerArn: listenerArn,
           Attributes: changedAttributes.map(([Key, Value]) => ({ Key, Value })),
@@ -606,9 +647,15 @@ export const ListenerProvider = (client: ListenerClient = elbv2) =>
       }
       const { removed, upsert } = diffTags(observedTags, desiredTags);
       if (upsert.length > 0) {
+        if (!createdByAlchemy) {
+          yield* requireOwnedListener(client, id, listenerArn);
+        }
         yield* client.addTags({ ResourceArns: [listenerArn], Tags: upsert });
       }
       if (removed.length > 0) {
+        if (!createdByAlchemy) {
+          yield* requireOwnedListener(client, id, listenerArn);
+        }
         yield* client.removeTags({
           ResourceArns: [listenerArn],
           TagKeys: removed,
@@ -634,13 +681,29 @@ export const ListenerProvider = (client: ListenerClient = elbv2) =>
         ),
       );
       if (liveTags === undefined) return;
-      const expectedOwnership =
+      let expectedOwnership =
         instanceId === ""
           ? ownershipTags(output.tags)
           : yield* createInternalTags(id);
       if (
+        expectedOwnership !== undefined &&
+        !hasTags(expectedOwnership, liveTags) &&
+        ownershipTags(output.tags) === undefined &&
+        listenerMatchesOutput(listener, output)
+      ) {
+        yield* client.addTags({
+          ResourceArns: [output.listenerArn],
+          Tags: createTagsList(expectedOwnership),
+        });
+        expectedOwnership = yield* createInternalTags(id);
+      }
+      const revalidatedTags = yield* readListenerTags(
+        client,
+        output.listenerArn,
+      );
+      if (
         expectedOwnership === undefined ||
-        !hasTags(expectedOwnership, liveTags)
+        !hasTags(expectedOwnership, revalidatedTags)
       ) {
         return yield* listenerOwnershipError(id, output.listenerArn);
       }
@@ -657,6 +720,28 @@ const listenerOwnershipError = (id: string, listenerArn: string) =>
     logicalId: id,
     physicalName: listenerArn,
   });
+
+const listenerMatchesOutput = (
+  listener: ListenerWithArn,
+  output: Listener["Attributes"],
+) =>
+  listener.ListenerArn === output.listenerArn &&
+  listener.LoadBalancerArn === output.loadBalancerArn &&
+  listener.Port === output.port;
+
+const requireOwnedListener = Effect.fn(function* (
+  client: ListenerClient,
+  id: string,
+  listenerArn: ListenerArn,
+) {
+  const listener = yield* findListener(client, { listenerArn });
+  if (!listener) return yield* listenerOwnershipError(id, listenerArn);
+  const tags = yield* readListenerTags(client, listenerArn);
+  if (!(yield* hasAlchemyTags(id, tags))) {
+    return yield* listenerOwnershipError(id, listenerArn);
+  }
+  return listener;
+});
 
 const ownershipTags = (tags: Record<string, string>) => {
   const stack = tags["alchemy::stack"];

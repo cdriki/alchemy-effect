@@ -124,11 +124,9 @@ export const HostedZoneProvider = () =>
             Effect.map((r) => r.ChangeInfo.Status),
             Effect.catchTag("NoSuchChange", () => Effect.succeed("PENDING")),
             Effect.repeat({
-              schedule: Schedule.max([
-                Schedule.fixed("2 seconds"),
-                Schedule.recurs(60),
-              ]),
+              schedule: Schedule.fixed("2 seconds"),
               until: (status) => status === "INSYNC",
+              times: 9,
             }),
           );
       });
