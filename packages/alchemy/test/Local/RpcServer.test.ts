@@ -85,32 +85,30 @@ for (const runtime of runtimes()) {
             const stub = (newWebSocketRpcSession as any)(
               url,
             ) as RpcStub<RpcProxyApi>;
-            const result = yield* Effect.promise(async () => {
-              const provider = await stub.getProvider("Test.Echo");
-              const handlers = unwrapRpcHandlers(provider as any) as {
-                echo: (msg: string) => Effect.Effect<string>;
-                read: () => Effect.Effect<
-                  never,
-                  {
-                    _tag: "ReadIdentityUnavailable";
-                    message: string;
-                  }
-                >;
-                readUnowned: () => Effect.Effect<{ id: string }>;
-              };
-              const echo = await Effect.runPromise(handlers.echo("hello"));
-              const unowned = await Effect.runPromise(handlers.readUnowned());
-              const identityFailure = await Effect.runPromise(
-                handlers
-                  .read()
-                  .pipe(
-                    Effect.catchTag("ReadIdentityUnavailable", (error) =>
-                      Effect.succeed(error.message),
-                    ),
-                  ),
+            const provider = yield* Effect.promise(() =>
+              stub.getProvider("Test.Echo"),
+            );
+            const handlers = unwrapRpcHandlers(provider as any) as {
+              echo: (msg: string) => Effect.Effect<string>;
+              read: () => Effect.Effect<
+                never,
+                {
+                  _tag: "ReadIdentityUnavailable";
+                  message: string;
+                }
+              >;
+              readUnowned: () => Effect.Effect<{ id: string }>;
+            };
+            const echo = yield* handlers.echo("hello");
+            const unowned = yield* handlers.readUnowned();
+            const identityFailure = yield* handlers
+              .read()
+              .pipe(
+                Effect.catchTag("ReadIdentityUnavailable", (error) =>
+                  Effect.succeed(error.message),
+                ),
               );
-              return { echo, identityFailure, unowned };
-            });
+            const result = { echo, identityFailure, unowned };
             expect(Object.keys(result).sort()).toEqual([
               "echo",
               "identityFailure",

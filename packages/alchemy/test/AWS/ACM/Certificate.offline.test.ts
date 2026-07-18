@@ -47,10 +47,11 @@ const makeValidationRoute53Client = (
     pendingChange?: boolean;
   } = {},
 ) => {
-  const records = structuredClone(initial);
+  const records = [...initial];
   const calls: Array<{ operation: string; input: unknown }> = [];
   let raceRecord = options.raceRecord;
   let noSuchChange = options.noSuchChangeOnce === true;
+  const cloneValue = <A>(value: A) => Effect.sync(() => structuredClone(value));
   const client = {
     listResourceRecordSets: (input) =>
       Effect.sync(() => {
@@ -66,7 +67,7 @@ const makeValidationRoute53Client = (
       Effect.gen(function* () {
         calls.push({ operation: "ChangeResourceRecordSets", input });
         if (raceRecord !== undefined) {
-          records.push(structuredClone(raceRecord));
+          records.push(yield* cloneValue(raceRecord));
           raceRecord = undefined;
           options.onCreate?.();
           return yield* Effect.fail(
@@ -79,7 +80,7 @@ const makeValidationRoute53Client = (
           );
         }
         const created = input.ChangeBatch.Changes[0]?.ResourceRecordSet;
-        if (created !== undefined) records.push(structuredClone(created));
+        if (created !== undefined) records.push(yield* cloneValue(created));
         options.onCreate?.();
         return {
           ChangeInfo: {

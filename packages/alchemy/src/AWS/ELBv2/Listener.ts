@@ -474,6 +474,7 @@ export const ListenerProvider = (client: ListenerClient = elbv2) =>
           const legacySeed =
             output !== undefined &&
             ownershipTags(output.tags) === undefined &&
+            ownershipTags(tags) === undefined &&
             listenerMatchesOutput(listener, output);
           if (!legacySeed) {
             return yield* listenerOwnershipError(id, listener.ListenerArn);
@@ -689,6 +690,7 @@ export const ListenerProvider = (client: ListenerClient = elbv2) =>
         expectedOwnership !== undefined &&
         !hasTags(expectedOwnership, liveTags) &&
         ownershipTags(output.tags) === undefined &&
+        ownershipTags(liveTags) === undefined &&
         listenerMatchesOutput(listener, output)
       ) {
         yield* client.addTags({
@@ -743,7 +745,8 @@ const requireOwnedListener = Effect.fn(function* (
   return listener;
 });
 
-const ownershipTags = (tags: Record<string, string>) => {
+const ownershipTags = (tags: Record<string, string> | undefined) => {
+  if (tags === undefined) return undefined;
   const stack = tags["alchemy::stack"];
   const stage = tags["alchemy::stage"];
   const id = tags["alchemy::id"];

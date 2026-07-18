@@ -1,4 +1,5 @@
 import {
+  deserializeRpcExit,
   unwrapRpcHandlers,
   wrapRpcHandlers,
   type RpcWrapped,
@@ -154,17 +155,29 @@ describe("Local.RpcSerialization", () => {
 
     it.effect("decodes legacy Success.value envelopes", () =>
       Effect.gen(function* () {
-        type LegacyClient = {
-          legacy: () => Effect.Effect<{ id: string }>;
-        };
-        const client = unwrapRpcHandlers<LegacyClient>({
-          legacy: () =>
-            Promise.resolve({
-              _tag: "Success" as const,
-              value: { id: "legacy" },
-            }),
-        }) as LegacyClient;
-        expect(yield* client.legacy()).toEqual({ id: "legacy" });
+        const value = yield* deserializeRpcExit({
+          _tag: "Success",
+          value: { id: "legacy" },
+        });
+        expect(value).toEqual({ id: "legacy" });
+      }),
+    );
+
+    it.effect("rejects legacy successes for ownership-sensitive reads", () =>
+      Effect.gen(function* () {
+        const exit = yield* Effect.exit(
+          deserializeRpcExit(
+            {
+              _tag: "Success",
+              value: { id: "legacy-unowned-with-lost-brand" },
+            },
+            true,
+          ),
+        );
+        expect(Exit.isFailure(exit)).toBe(true);
+        if (Exit.isFailure(exit)) {
+          expect(Cause.hasDies(exit.cause)).toBe(true);
+        }
       }),
     );
 

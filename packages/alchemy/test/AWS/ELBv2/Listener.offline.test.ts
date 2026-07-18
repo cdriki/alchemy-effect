@@ -92,6 +92,13 @@ const listenerOutput = (listenerArn: ListenerArn): Listener["Attributes"] => ({
   responseHeaders: { strictTransportSecurity: "max-age=31536000" },
 });
 
+const legacyListenerOutput = (
+  listenerArn: ListenerArn,
+): Listener["Attributes"] => {
+  const { tags: _tags, ...output } = listenerOutput(listenerArn);
+  return output as Listener["Attributes"];
+};
+
 const attributesFromInput = (input: unknown): unknown =>
   typeof input === "object" && input !== null && "Attributes" in input
     ? input.Attributes
@@ -376,7 +383,7 @@ it.effect("migrates verified legacy listener state before mutation", () => {
       ...lifecycleInput,
       news: props,
       olds: props,
-      output: { ...listenerOutput(arn), tags: {} },
+      output: legacyListenerOutput(arn),
       operation: "recover",
       session: testSession,
     });
@@ -386,6 +393,46 @@ it.effect("migrates verified legacy listener state before mutation", () => {
     expect(operations.indexOf("AddTags")).toBeLessThan(
       operations.indexOf("ModifyListener"),
     );
+  }).pipe(
+    Effect.provide(ListenerProvider(mock.client)),
+    provideAwsLifecycle("eu-south-1"),
+  );
+});
+
+it.effect("refuses to migrate legacy state over a re-owned listener", () => {
+  const arn = makeListenerArn("legacy-reowned");
+  const mock = makeListenerClient([
+    listenerState(arn, {
+      listener: {
+        ...listenerState(arn).listener,
+        SslPolicy: "ELBSecurityPolicy-2016-08",
+      },
+      tags: {
+        "alchemy::stack": "other-stack",
+        "alchemy::stage": "production",
+        "alchemy::id": "OtherListener",
+      },
+    }),
+  ]);
+  return Effect.gen(function* () {
+    const provider = yield* Provider.findProvider(Listener);
+    const error = yield* provider
+      .reconcile({
+        ...lifecycleInput,
+        news: props,
+        olds: props,
+        output: legacyListenerOutput(arn),
+        operation: "recover",
+        session: testSession,
+      })
+      .pipe(Effect.flip);
+
+    expect(error).toMatchObject({ _tag: "OwnedBySomeoneElse" });
+    expect(
+      mock.calls.filter(({ operation }) =>
+        /^(Modify|Add|Remove|Delete)/.test(operation),
+      ),
+    ).toEqual([]);
   }).pipe(
     Effect.provide(ListenerProvider(mock.client)),
     provideAwsLifecycle("eu-south-1"),
@@ -769,6 +816,58 @@ it.live("deletes only listeners whose live ownership still matches", () => {
       "DeleteListener",
     );
   });
+});
+
+it.effect("migrates exact legacy listener state before delete", () => {
+  const arn = makeListenerArn("legacy-delete");
+  const mock = makeListenerClient([listenerState(arn, { tags: {} })]);
+  return Effect.gen(function* () {
+    const provider = yield* Provider.findProvider(Listener);
+    yield* provider.delete({
+      ...lifecycleInput,
+      olds: props,
+      output: legacyListenerOutput(arn),
+      session: testSession,
+    });
+    const operations = mock.calls.map(({ operation }) => operation);
+    expect(operations.indexOf("AddTags")).toBeLessThan(
+      operations.indexOf("DeleteListener"),
+    );
+  }).pipe(
+    Effect.provide(ListenerProvider(mock.client)),
+    provideAwsLifecycle("eu-south-1"),
+  );
+});
+
+it.effect("refuses legacy deletion after the listener is re-owned", () => {
+  const arn = makeListenerArn("legacy-reowned-delete");
+  const mock = makeListenerClient([
+    listenerState(arn, {
+      tags: {
+        "alchemy::stack": "other-stack",
+        "alchemy::stage": "production",
+        "alchemy::id": "OtherListener",
+      },
+    }),
+  ]);
+  return Effect.gen(function* () {
+    const provider = yield* Provider.findProvider(Listener);
+    const error = yield* provider
+      .delete({
+        ...lifecycleInput,
+        olds: props,
+        output: legacyListenerOutput(arn),
+        session: testSession,
+      })
+      .pipe(Effect.flip);
+    expect(error).toMatchObject({ _tag: "OwnedBySomeoneElse" });
+    expect(mock.calls.map(({ operation }) => operation)).not.toContain(
+      "DeleteListener",
+    );
+  }).pipe(
+    Effect.provide(ListenerProvider(mock.client)),
+    provideAwsLifecycle("eu-south-1"),
+  );
 });
 
 it.live("treats an already-missing listener as deleted", () => {

@@ -1,4 +1,5 @@
 import * as Cause from "effect/Cause";
+import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import { flow } from "effect/Function";
@@ -28,7 +29,7 @@ type RpcWrappedStreamHandler<Args extends Array<any>, Success, Error> = (
 
 type RpcSerializedStream<Success, _Error> = ReadableStream<Success>;
 
-type RpcSerializedExit<Success, Error> =
+export type RpcSerializedExit<Success, Error> =
   | {
       _tag: "Success";
       result: Extract<RpcSerializedSuccess<Success>, { _tag: "Owned" }>;
@@ -91,6 +92,7 @@ export const wrapRpcHandlers = <T extends Record<string, any>>(
 export const unwrapRpcHandlers = <T extends Record<string, any>>(
   handlers: RpcWrapped<T>,
   streamKeys?: Array<keyof T>,
+  ownershipSensitiveKeys?: Array<keyof T>,
 ): RpcUnwrapped<T> => {
   return Object.fromEntries(
     Object.entries(handlers).map(([key, value]) => [
@@ -98,7 +100,7 @@ export const unwrapRpcHandlers = <T extends Record<string, any>>(
       typeof value === "function"
         ? streamKeys?.includes(key)
           ? unwrapRpcStreamHandler(value)
-          : unwrapRpcEffectHandler(value)
+          : unwrapRpcEffectHandler(value, ownershipSensitiveKeys?.includes(key))
         : typeof value === "object" && value !== null && !Array.isArray(value)
           ? unwrapRpcHandlers(value)
           : value,
@@ -206,35 +208,69 @@ const wrapRpcStreamHandler = <Args extends Array<any>, Success, Error>(
 
 const unwrapRpcEffectHandler = <Args extends Array<any>, Success, Error>(
   handler: RpcWrappedEffectHandler<Args, Success, Error>,
+  ownershipSensitive = false,
 ): RpcEffectHandler<Args, Success, Error> =>
   flow(
     (...args) => serializeRpcArgs(args) as Args,
     (args) => Effect.promise(() => handler(args)),
-    Effect.flatMap((exit): Exit.Exit<Success, Error> => {
-      if (exit._tag === "Success") {
-        return Exit.succeed(
-          "result" in exit ? deserializeSuccess(exit.result) : exit.value,
+    Effect.flatMap((exit) => deserializeRpcExit(exit, ownershipSensitive)),
+  );
+
+export class RpcOwnershipProtocolMismatch extends Data.TaggedError(
+  "RpcOwnershipProtocolMismatch",
+)<{ message: string }> {}
+
+/** @internal */
+export const deserializeRpcExit = <Success, Error>(
+  exit: RpcSerializedExit<Success, Error>,
+  ownershipSensitive = false,
+): Exit.Exit<Success, Error> => {
+  if (exit._tag === "Success") {
+    if ("result" in exit) {
+      if (exit.ownershipVersion !== 1) {
+        return Exit.die(
+          new RpcOwnershipProtocolMismatch({
+            message: "Unsupported RPC ownership protocol version",
+          }),
         );
       }
-      if (exit._tag === "OwnershipRequired") {
-        return Exit.succeed(deserializeSuccess(exit.result));
-      }
-      return Exit.failCause(
-        Cause.fromReasons(
-          exit.cause.map((reason): Cause.Reason<Error> => {
-            switch (reason._tag) {
-              case "Fail":
-                return Cause.makeFailReason(reason.error);
-              case "Die":
-                return Cause.makeDieReason(reason.defect);
-              case "Interrupt":
-                return Cause.makeInterruptReason(reason.fiberId);
-            }
-          }),
-        ),
+      return Exit.succeed(deserializeSuccess(exit.result));
+    }
+    if (ownershipSensitive) {
+      return Exit.die(
+        new RpcOwnershipProtocolMismatch({
+          message:
+            "Ownership-sensitive RPC requires a versioned success envelope",
+        }),
       );
-    }),
+    }
+    return Exit.succeed(exit.value);
+  }
+  if (exit._tag === "OwnershipRequired") {
+    if (exit.ownershipVersion !== 1) {
+      return Exit.die(
+        new RpcOwnershipProtocolMismatch({
+          message: "Unsupported RPC ownership protocol version",
+        }),
+      );
+    }
+    return Exit.succeed(deserializeSuccess(exit.result));
+  }
+  return Exit.failCause(
+    Cause.fromReasons(
+      exit.cause.map((reason): Cause.Reason<Error> => {
+        switch (reason._tag) {
+          case "Fail":
+            return Cause.makeFailReason(reason.error);
+          case "Die":
+            return Cause.makeDieReason(reason.defect);
+          case "Interrupt":
+            return Cause.makeInterruptReason(reason.fiberId);
+        }
+      }),
+    ),
   );
+};
 
 const unwrapRpcStreamHandler = <Args extends Array<any>, Success, Error>(
   handler: RpcWrappedStreamHandler<Args, Success, Error>,

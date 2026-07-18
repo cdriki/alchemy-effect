@@ -72,7 +72,7 @@ const make = Effect.fn(function* (spawnerUrl: string) {
             RpcProxyApi["getProvider"]
           >,
       );
-      return unwrapRpcHandlers(provider, ["tail"]);
+      return unwrapRpcHandlers(provider, ["tail"], ["read"]);
     }),
   });
 });

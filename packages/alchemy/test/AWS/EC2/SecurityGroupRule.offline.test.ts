@@ -100,22 +100,31 @@ const makeClient = (
   const visibility: string[] = [];
   let hiddenIdReads = options.hiddenIdReads ?? 0;
 
-  const authorize = () => {
-    const created = ruleFor({ Tags: options.raceTags ?? ownershipTags });
-    rules.push(created);
-    calls.push("authorize");
-    return options.authorizeDuplicate
-      ? Effect.fail(new EC2.InvalidPermissionDuplicate({}))
-      : Effect.succeed({ SecurityGroupRules: [created] });
-  };
+  const authorize = () =>
+    Effect.sync(() => {
+      const created = ruleFor({ Tags: options.raceTags ?? ownershipTags });
+      rules.push(created);
+      calls.push("authorize");
+      return created;
+    }).pipe(
+      Effect.flatMap((created) =>
+        options.authorizeDuplicate
+          ? Effect.fail(new EC2.InvalidPermissionDuplicate({}))
+          : Effect.succeed({ SecurityGroupRules: [created] }),
+      ),
+    );
 
-  const revoke = () => {
-    calls.push("revoke");
-    rules.splice(0, rules.length);
-    return options.revokeNotFound
-      ? Effect.fail(new EC2.InvalidPermissionNotFound({}))
-      : Effect.succeed({ Return: true });
-  };
+  const revoke = () =>
+    Effect.sync(() => {
+      calls.push("revoke");
+      rules.splice(0, rules.length);
+    }).pipe(
+      Effect.flatMap(() =>
+        options.revokeNotFound
+          ? Effect.fail(new EC2.InvalidPermissionNotFound({}))
+          : Effect.succeed({ Return: true }),
+      ),
+    );
 
   const updateDescription = (
     direction: "ingress" | "egress",
@@ -159,21 +168,23 @@ const makeClient = (
         };
       }),
     listSecurityGroupRules: () =>
-      Effect.succeed([{ SecurityGroupRules: [...rules] }]),
+      Effect.sync(() => [{ SecurityGroupRules: [...rules] }]),
     authorizeSecurityGroupIngress: authorize,
     authorizeSecurityGroupEgress: authorize,
     updateSecurityGroupRuleDescriptionsIngress: (input) =>
       updateDescription("ingress", input),
     updateSecurityGroupRuleDescriptionsEgress: (input) =>
       updateDescription("egress", input),
-    createTags: () => {
-      calls.push("createTags");
-      return Effect.succeed({});
-    },
-    deleteTags: () => {
-      calls.push("deleteTags");
-      return Effect.succeed({});
-    },
+    createTags: () =>
+      Effect.sync(() => {
+        calls.push("createTags");
+        return {};
+      }),
+    deleteTags: () =>
+      Effect.sync(() => {
+        calls.push("deleteTags");
+        return {};
+      }),
     revokeSecurityGroupIngress: revoke,
     revokeSecurityGroupEgress: revoke,
   } satisfies SecurityGroupRuleClient;

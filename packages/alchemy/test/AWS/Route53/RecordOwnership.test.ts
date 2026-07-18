@@ -153,11 +153,12 @@ const makeRoute53 = () => {
             nextRecordSets.push(yield* cloneValue(change.ResourceRecordSet));
           }
         } else if (change.Action === "DELETE") {
-          if (
-            index < 0 ||
-            JSON.stringify(nextRecordSets[index]) !==
-              JSON.stringify(change.ResourceRecordSet)
-          ) {
+          const sameValue = yield* Effect.sync(
+            () =>
+              JSON.stringify(nextRecordSets[index]) ===
+              JSON.stringify(change.ResourceRecordSet),
+          );
+          if (index < 0 || !sameValue) {
             return yield* new route53.InvalidChangeBatch({
               message: "record does not exist",
             });

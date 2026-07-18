@@ -31,6 +31,8 @@ export interface MockCertificate {
   tags: Record<string, string>;
 }
 
+const cloneValue = <A>(value: A) => Effect.sync(() => structuredClone(value));
+
 export const makeCertificateClient = (
   initial: MockCertificate[] = [],
   options: { pageSize?: number; deleteAfterDescribe?: boolean } = {},
@@ -43,7 +45,10 @@ export const makeCertificateClient = (
   const certificates = new Map(
     initial.map((certificate) => [
       certificate.detail.CertificateArn!,
-      structuredClone(certificate),
+      {
+        detail: { ...certificate.detail },
+        tags: { ...certificate.tags },
+      },
     ]),
   );
   const certificateInRegion = (certificateArn: string, region: string) =>
@@ -127,7 +132,7 @@ export const makeCertificateClient = (
             new acm.ResourceNotFoundException({ message: "missing" }),
           );
         }
-        const detail = structuredClone(certificate.detail);
+        const detail = yield* cloneValue(certificate.detail);
         if (deleteAfterDescribe) {
           deleteAfterDescribe = false;
           certificates.delete(input.CertificateArn);
@@ -274,9 +279,15 @@ const toDescribedAction = (action: elbv2.Action): DescribedAction => ({
 });
 
 const toStoredListener = (entry: MockListener): StoredMockListener => ({
-  ...structuredClone(entry),
+  ...entry,
+  tags: { ...entry.tags },
+  attributes: { ...entry.attributes },
+  certificates: entry.certificates?.map((certificate) => ({ ...certificate })),
   listener: {
-    ...structuredClone(entry.listener),
+    ...entry.listener,
+    Certificates: entry.listener.Certificates?.map((certificate) => ({
+      ...certificate,
+    })),
     DefaultActions: (entry.listener.DefaultActions ?? []).map(
       toDescribedAction,
     ),
@@ -286,7 +297,7 @@ const toStoredListener = (entry: MockListener): StoredMockListener => ({
 const omitListenerArn = (
   listener: DescribedListenerWithArn,
 ): DescribedListener => {
-  const { ListenerArn: _listenerArn, ...rest } = structuredClone(listener);
+  const { ListenerArn: _listenerArn, ...rest } = listener;
   return rest;
 };
 
@@ -336,7 +347,7 @@ export const makeListenerClient = (
   const describeListeners = (input: elbv2.DescribeListenersInput) =>
     Effect.gen(function* () {
       yield* recordCall(calls, "DescribeListeners", input);
-      const found = structuredClone(findListeners(input));
+      const found = yield* cloneValue(findListeners(input));
       if (deleteAfterDescribe) {
         deleteAfterDescribe = false;
         for (const listener of found) listeners.delete(listener.ListenerArn);
@@ -404,7 +415,7 @@ export const makeListenerClient = (
           Listeners: [
             options.omitCreateListenerArn
               ? omitListenerArn(stored.listener)
-              : structuredClone(stored.listener),
+              : yield* cloneValue(stored.listener),
           ],
         } satisfies elbv2.CreateListenerOutput;
       }),
@@ -438,7 +449,7 @@ export const makeListenerClient = (
           Listeners: [
             options.omitModifyListenerArn
               ? omitListenerArn(entry.listener)
-              : structuredClone(entry.listener),
+              : yield* cloneValue(entry.listener),
           ],
         } satisfies elbv2.ModifyListenerOutput;
       }),
@@ -448,7 +459,7 @@ export const makeListenerClient = (
       Effect.gen(function* () {
         yield* recordCall(calls, "DescribeListenerCertificates", input);
         const entry = yield* requireStoredListener(input.ListenerArn);
-        return { Certificates: structuredClone(entry.certificates ?? []) };
+        return { Certificates: yield* cloneValue(entry.certificates ?? []) };
       }),
     addListenerCertificates: (input: elbv2.AddListenerCertificatesInput) =>
       Effect.gen(function* () {

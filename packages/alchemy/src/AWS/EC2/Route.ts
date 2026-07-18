@@ -13,7 +13,6 @@ import { isResolved } from "../../Diff.ts";
 import * as Provider from "../../Provider.ts";
 import { Resource } from "../../Resource.ts";
 import type { Providers } from "../Providers.ts";
-import type { VpcPeeringConnectionId } from "./VpcPeeringConnection.ts";
 import { cidrEquals } from "./Cidr.ts";
 
 export interface RouteProps {
@@ -151,7 +150,7 @@ export interface Route extends Resource<
     /**
      * The ID of the VPC peering connection the route targets.
      */
-    vpcPeeringConnectionId?: VpcPeeringConnectionId;
+    vpcPeeringConnectionId?: string;
     /**
      * The ID of the transit gateway the route targets.
      */
@@ -563,9 +562,7 @@ const makeRouteProvider = <R>(client: RouteClient<R>) =>
                         natGatewayId: r.NatGatewayId,
                         instanceId: r.InstanceId,
                         networkInterfaceId: r.NetworkInterfaceId,
-                        vpcPeeringConnectionId: toVpcPeeringConnectionId(
-                          r.VpcPeeringConnectionId,
-                        ),
+                        vpcPeeringConnectionId: r.VpcPeeringConnectionId,
                         transitGatewayId: r.TransitGatewayId,
                         localGatewayId: r.LocalGatewayId,
                         carrierGatewayId: r.CarrierGatewayId,
@@ -711,9 +708,7 @@ const routeToAttributes = (
   natGatewayId: route.NatGatewayId,
   instanceId: route.InstanceId,
   networkInterfaceId: route.NetworkInterfaceId,
-  vpcPeeringConnectionId: toVpcPeeringConnectionId(
-    route.VpcPeeringConnectionId,
-  ),
+  vpcPeeringConnectionId: route.VpcPeeringConnectionId,
   transitGatewayId: route.TransitGatewayId,
   localGatewayId: route.LocalGatewayId,
   carrierGatewayId: route.CarrierGatewayId,
@@ -724,11 +719,5 @@ const routeToAttributes = (
 const isRouteTableId = (value: string): boolean =>
   /^rtb-[A-Za-z0-9]+$/.test(value);
 
-const toVpcPeeringConnectionId = (
-  value: string | undefined,
-): VpcPeeringConnectionId | undefined =>
-  value && isVpcPeeringConnectionId(value) ? value : undefined;
-
-const isVpcPeeringConnectionId = (
-  value: string,
-): value is VpcPeeringConnectionId => /^pcx-[A-Za-z0-9]+$/.test(value);
+const isVpcPeeringConnectionId = (value: string): boolean =>
+  /^pcx-[A-Za-z0-9]+$/.test(value);

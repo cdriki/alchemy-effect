@@ -199,6 +199,15 @@ const reconcile = (
   });
 
 describe("AWS.EC2.Route offline ownership", () => {
+  it.effect("keeps output peering IDs string-compatible", () =>
+    Effect.sync(() => {
+      const attributes = {
+        vpcPeeringConnectionId: "custom-provider-peer",
+      } satisfies Pick<Route["Attributes"], "vpcPeeringConnectionId">;
+      expect(attributes.vpcPeeringConnectionId).toBe("custom-provider-peer");
+    }),
+  );
+
   it.effect("fails closed on a cold collision", () => {
     const fake = makeClient(routeFor(newProps));
     return useProvider(fake.client, (provider) =>
