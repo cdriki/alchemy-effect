@@ -12,6 +12,7 @@ import {
   type RouteClient,
   RouteProviderWithClient,
 } from "@/AWS/EC2/RouteTestSupport.ts";
+import type { VpcPeeringConnectionId } from "@/AWS/EC2/VpcPeeringConnection.ts";
 import * as Provider from "@/Provider.ts";
 import * as EC2 from "@distilled.cloud/aws/ec2";
 import { describe, expect, it } from "alchemy-test";
@@ -38,7 +39,7 @@ const isRouteTableId = (
 
 const isVpcPeeringConnectionId = (
   value: string | undefined,
-): value is NonNullable<RouteProps["vpcPeeringConnectionId"]> =>
+): value is VpcPeeringConnectionId =>
   value !== undefined && /^pcx-[A-Za-z0-9]+$/.test(value);
 
 const routeFor = (props: RouteProps): EC2.Route => ({
@@ -70,7 +71,9 @@ const outputFor = (props: RouteProps): Route["Attributes"] => ({
   natGatewayId: props.natGatewayId,
   instanceId: props.instanceId,
   networkInterfaceId: props.networkInterfaceId,
-  vpcPeeringConnectionId: props.vpcPeeringConnectionId,
+  vpcPeeringConnectionId: isVpcPeeringConnectionId(props.vpcPeeringConnectionId)
+    ? props.vpcPeeringConnectionId
+    : undefined,
   transitGatewayId: props.transitGatewayId,
   localGatewayId: props.localGatewayId,
   carrierGatewayId: props.carrierGatewayId,
@@ -88,6 +91,43 @@ const makeClient = (
 ) => {
   let route = initial;
   const calls: string[] = [];
+  const createRoute: RouteClient["createRoute"] = (input) =>
+    options.createRace
+      ? Effect.sync(() => {
+          calls.push("create");
+          route = options.createRace;
+        }).pipe(
+          Effect.flatMap(() => Effect.fail(new EC2.RouteAlreadyExists({}))),
+        )
+      : Effect.gen(function* () {
+          const routeTableId = input.RouteTableId;
+          if (!isRouteTableId(routeTableId)) {
+            return yield* Effect.die(
+              new Error(`invalid RouteTableId: ${routeTableId}`),
+            );
+          }
+          yield* Effect.sync(() => {
+            calls.push("create");
+            route = routeFor({
+              routeTableId,
+              destinationCidrBlock: input.DestinationCidrBlock,
+              destinationIpv6CidrBlock: input.DestinationIpv6CidrBlock,
+              destinationPrefixListId: input.DestinationPrefixListId,
+              gatewayId: input.GatewayId,
+              natGatewayId: input.NatGatewayId,
+              instanceId: input.InstanceId,
+              networkInterfaceId: input.NetworkInterfaceId,
+              vpcPeeringConnectionId: input.VpcPeeringConnectionId,
+              transitGatewayId: input.TransitGatewayId,
+              localGatewayId: input.LocalGatewayId,
+              carrierGatewayId: input.CarrierGatewayId,
+              egressOnlyInternetGatewayId: input.EgressOnlyInternetGatewayId,
+              coreNetworkArn: input.CoreNetworkArn,
+              vpcEndpointId: input.VpcEndpointId,
+            });
+          });
+          return { Return: true };
+        });
   const client = {
     describeRouteTables: () =>
       Effect.sync(() => {
@@ -102,56 +142,7 @@ const makeClient = (
         };
       }),
     listRouteTables: () => Effect.succeed([]),
-    createRoute: (input: EC2.CreateRouteRequest) =>
-      options.createRace
-        ? Effect.sync(() => {
-            calls.push("create");
-            route = options.createRace;
-          }).pipe(
-            Effect.flatMap(() => Effect.fail(new EC2.RouteAlreadyExists({}))),
-          )
-        : Effect.gen(function* () {
-            const routeTableId = input.RouteTableId;
-            if (!isRouteTableId(routeTableId)) {
-              return yield* new UnknownAwsError({
-                errorTag: "InvalidRouteTableId.Malformed",
-                errorData: { value: routeTableId },
-                message: "invalid RouteTableId",
-              });
-            }
-            const vpcPeeringConnectionId = input.VpcPeeringConnectionId;
-            if (
-              vpcPeeringConnectionId !== undefined &&
-              !isVpcPeeringConnectionId(vpcPeeringConnectionId)
-            ) {
-              return yield* new UnknownAwsError({
-                errorTag: "InvalidVpcPeeringConnectionId.Malformed",
-                errorData: { value: vpcPeeringConnectionId },
-                message: "invalid VpcPeeringConnectionId",
-              });
-            }
-            yield* Effect.sync(() => {
-              calls.push("create");
-              route = routeFor({
-                routeTableId,
-                destinationCidrBlock: input.DestinationCidrBlock,
-                destinationIpv6CidrBlock: input.DestinationIpv6CidrBlock,
-                destinationPrefixListId: input.DestinationPrefixListId,
-                gatewayId: input.GatewayId,
-                natGatewayId: input.NatGatewayId,
-                instanceId: input.InstanceId,
-                networkInterfaceId: input.NetworkInterfaceId,
-                vpcPeeringConnectionId,
-                transitGatewayId: input.TransitGatewayId,
-                localGatewayId: input.LocalGatewayId,
-                carrierGatewayId: input.CarrierGatewayId,
-                egressOnlyInternetGatewayId: input.EgressOnlyInternetGatewayId,
-                coreNetworkArn: input.CoreNetworkArn,
-                vpcEndpointId: input.VpcEndpointId,
-              });
-            });
-            return { Return: true };
-          }),
+    createRoute,
     replaceRoute: (input: EC2.ReplaceRouteRequest) =>
       Effect.sync(() => {
         calls.push("replace");
@@ -328,12 +319,7 @@ describe("AWS.EC2.Route offline ownership", () => {
         }),
       );
       const ipv6 = yield* useProvider(ipv6Fake.client, (provider) =>
-        reconcile(
-          provider,
-          ipv6News,
-          ipv6Stored,
-          outputFor(ipv6Stored),
-        ),
+        reconcile(provider, ipv6News, ipv6Stored, outputFor(ipv6Stored)),
       );
       expect(ipv4.destinationCidrBlock).toBe("10.0.0.0/16");
       expect(ipv6.destinationIpv6CidrBlock).toBe("2001:db8::/64");
@@ -359,11 +345,8 @@ describe("AWS.EC2.Route offline ownership", () => {
         ).pipe(Effect.flip);
         expect(error).toBeInstanceOf(RouteInvalidVpcPeeringConnectionId);
         expect(
-          (error as RouteInvalidVpcPeeringConnectionId)
-            .vpcPeeringConnectionId,
-        ).toBe(
-          "not-a-peering-id",
-        );
+          (error as RouteInvalidVpcPeeringConnectionId).vpcPeeringConnectionId,
+        ).toBe("not-a-peering-id");
         expect(fake.calls).not.toContain("create");
       }),
     );

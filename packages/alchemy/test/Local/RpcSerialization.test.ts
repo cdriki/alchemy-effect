@@ -154,24 +154,26 @@ describe("Local.RpcSerialization", () => {
 
     it.effect("decodes legacy Success.value envelopes", () =>
       Effect.gen(function* () {
-        const client = unwrapRpcHandlers<{
+        type LegacyClient = {
           legacy: () => Effect.Effect<{ id: string }>;
-        }>({
+        };
+        const client = unwrapRpcHandlers<LegacyClient>({
           legacy: () =>
-            Effect.runPromise(
-              Effect.succeed({
-                _tag: "Success" as const,
-                value: { id: "legacy" },
-              }),
-            ),
-        });
+            Promise.resolve({
+              _tag: "Success" as const,
+              value: { id: "legacy" },
+            }),
+        }) as LegacyClient;
         expect(yield* client.legacy()).toEqual({ id: "legacy" });
       }),
     );
 
     it.effect("emits ownership-aware Success.result envelopes", () =>
       Effect.gen(function* () {
-        const wrapped = wrapRpcHandlers({ ok: () => Effect.succeed(42) });
+        const handlers: { ok: () => Effect.Effect<number> } = {
+          ok: () => Effect.succeed(42),
+        };
+        const wrapped = wrapRpcHandlers(handlers);
         const exit = yield* Effect.promise(() => wrapped.ok([]));
         expect(exit).toEqual({
           _tag: "Success",

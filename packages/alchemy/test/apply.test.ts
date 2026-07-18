@@ -620,12 +620,18 @@ describe("deleteFirst replacements", () => {
         );
 
         let statusDuringDelete: string | undefined;
+        const stateStore = yield* yield* State;
+        const currentStack = yield* Stack;
         yield* DeleteFirstResource("R", { replaceString: "v2" }).pipe(
           stack.deploy,
           hook({
             delete: () =>
               Effect.gen(function* () {
-                const state = yield* getState<ReplacingResourceState>("R");
+                const state = (yield* stateStore.get({
+                  stack: currentStack.name,
+                  stage: currentStack.stage,
+                  fqn: "R",
+                })) as ReplacingResourceState | undefined;
                 statusDuringDelete = state?.old.status;
               }),
           }),
@@ -635,47 +641,45 @@ describe("deleteFirst replacements", () => {
       }),
   );
 
-  test.provider(
-    "revalidates ownership immediately before delete",
-    (stack) =>
-      Effect.gen(function* () {
-        yield* DeleteFirstResource("R", { replaceString: "v1" }).pipe(
-          stack.deploy,
-        );
+  test.provider("revalidates ownership immediately before delete", (stack) =>
+    Effect.gen(function* () {
+      yield* DeleteFirstResource("R", { replaceString: "v1" }).pipe(
+        stack.deploy,
+      );
 
-        let reads = 0;
-        let deleted = false;
-        const exit = yield* DeleteFirstResource("R", {
-          replaceString: "v2",
-        }).pipe(
-          stack.deploy,
-          hook({
-            read: () =>
-              Effect.sync(() => ++reads).pipe(
-                Effect.map((read) =>
-                  read === 1
-                    ? undefined
-                    : Unowned({
-                        name: "R",
-                        string: "R",
-                        replaceString: "v1",
-                      }),
-                ),
+      let reads = 0;
+      let deleted = false;
+      const exit = yield* DeleteFirstResource("R", {
+        replaceString: "v2",
+      }).pipe(
+        stack.deploy,
+        hook({
+          read: () =>
+            Effect.sync(() => ++reads).pipe(
+              Effect.map((read) =>
+                read === 1
+                  ? undefined
+                  : Unowned({
+                      name: "R",
+                      string: "R",
+                      replaceString: "v1",
+                    }),
               ),
-            delete: () =>
-              Effect.sync(() => {
-                deleted = true;
-              }),
-          }),
-          Effect.exit,
-        );
+            ),
+          delete: () =>
+            Effect.sync(() => {
+              deleted = true;
+            }),
+        }),
+        Effect.exit,
+      );
 
-        expect(Exit.isFailure(exit)).toBe(true);
-        expect(reads).toBe(2);
-        expect(deleted).toBe(false);
-        const state = yield* getState<ReplacingResourceState>("R");
-        expect(state?.old.status).toBe("deleting");
-      }),
+      expect(Exit.isFailure(exit)).toBe(true);
+      expect(reads).toBe(2);
+      expect(deleted).toBe(false);
+      const state = yield* getState<ReplacingResourceState>("R");
+      expect(state?.old.status).toBe("deleting");
+    }),
   );
 
   test.provider(
@@ -2767,9 +2771,9 @@ describe("from deleting state", () => {
     (stack) =>
       Effect.gen(function* () {
         yield* TestResource("A", { string: "owned" }).pipe(stack.deploy);
-        yield* stack.destroy().pipe(
-          hook({ delete: () => Effect.fail(new ResourceFailure()) }),
-        );
+        yield* stack
+          .destroy()
+          .pipe(hook({ delete: () => Effect.fail(new ResourceFailure()) }));
 
         let reads = 0;
         let deleted = false;
@@ -5681,12 +5685,13 @@ describe("interrupted create persists no unresolved Output exprs", () => {
 
         const b = yield* getState("B");
         expect(b?.status).toEqual("creating");
+        expect(b).toBeDefined();
         // State only holds plain data: the unresolved expr must be
         // stripped, never persisted as a live proxy. A later destroy plan
         // hands these props back to `provider.read` as `olds`; a live
         // proxy explodes on first string coercion (e.g. inside a distilled
         // path-parameter builder).
-        expect((b?.props as TestResourceProps).string).toBeUndefined();
+        expect((b!.props as TestResourceProps).string).toBeUndefined();
 
         yield* stack.destroy();
         expect(yield* getState("B")).toBeUndefined();
