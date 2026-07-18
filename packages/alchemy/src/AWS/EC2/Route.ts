@@ -401,10 +401,7 @@ const makeRouteProvider = <R>(client: RouteClient<R>) =>
 
           // Destination change requires replacement
           if (
-            !cidrEquals(
-              olds.destinationCidrBlock,
-              news.destinationCidrBlock,
-            ) ||
+            !cidrEquals(olds.destinationCidrBlock, news.destinationCidrBlock) ||
             !cidrEquals(
               olds.destinationIpv6CidrBlock,
               news.destinationIpv6CidrBlock,

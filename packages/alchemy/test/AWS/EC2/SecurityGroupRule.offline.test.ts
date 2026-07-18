@@ -129,8 +129,7 @@ const makeClient = (
       for (const description of input.SecurityGroupRuleDescriptions ?? []) {
         const rule = rules.find(
           (candidate) =>
-            candidate.SecurityGroupRuleId ===
-            description.SecurityGroupRuleId,
+            candidate.SecurityGroupRuleId === description.SecurityGroupRuleId,
         );
         if (rule) rule.Description = description.Description;
       }

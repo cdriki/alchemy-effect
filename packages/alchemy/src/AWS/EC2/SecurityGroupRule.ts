@@ -736,9 +736,9 @@ const makeSecurityGroupRuleProvider = <R>(
               ],
               DryRun: false,
             };
-            yield* (news.type === "ingress"
+            yield* news.type === "ingress"
               ? client.updateSecurityGroupRuleDescriptionsIngress(request)
-              : client.updateSecurityGroupRuleDescriptionsEgress(request));
+              : client.updateSecurityGroupRuleDescriptionsEgress(request);
           }
 
           // Sync tags — observed cloud tags vs desired.

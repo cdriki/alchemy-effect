@@ -1079,23 +1079,25 @@ const executeNode = (
                   "Re-run with `--adopt` (or wrap the effect in `adopt(true)`) to delete it.",
               });
               if (observed !== undefined) {
-                yield* node.provider.delete({
-                  id: logicalId,
-                  fqn,
-                  instanceId: old.instanceId,
-                  olds: old.props,
-                  output: observed,
-                  session: scopedSession,
-                  bindings: [],
-                }).pipe(
-                  instrumentLifecycle(
-                    "delete",
+                yield* node.provider
+                  .delete({
+                    id: logicalId,
                     fqn,
-                    node.resource.Type,
-                    logicalId,
-                    old.instanceId,
-                  ),
-                );
+                    instanceId: old.instanceId,
+                    olds: old.props,
+                    output: observed,
+                    session: scopedSession,
+                    bindings: [],
+                  })
+                  .pipe(
+                    instrumentLifecycle(
+                      "delete",
+                      fqn,
+                      node.resource.Type,
+                      logicalId,
+                      old.instanceId,
+                    ),
+                  );
               }
             }
             if (nestedOld) {
@@ -1978,44 +1980,45 @@ const collectGarbage = Effect.fn(function* (
                   message: `Cannot delete resource '${fqn}' because persisted deleting props are unavailable`,
                 });
               }
-              const observed =
-                interruptedDeletion
-                  ? yield* revalidateBeforeDelete({
-                      provider,
-                      resourceAdopt: isDeleteNode(node)
-                        ? node.resource.Adopt
-                        : plan.resources[fqn]?.resource.Adopt,
-                      fqn,
-                      logicalId,
-                      resourceType,
-                      instanceId,
-                      props,
-                      output: attr,
-                      interrupted: interruptedDeletion,
-                      message:
-                        `Cannot delete resource '${fqn}' (${resourceType}): ` +
-                        "the cloud resource exists but ownership cannot be proven. " +
-                        "Re-run with `--adopt` (or wrap the effect in `adopt(true)`) to delete it.",
-                    })
-                  : attr;
-              if (observed !== undefined) {
-                yield* provider.delete({
-                  id: logicalId,
-                  fqn,
-                  instanceId,
-                  olds: props,
-                  output: observed,
-                  session: scopedSession,
-                  bindings: [],
-                }).pipe(
-                  instrumentLifecycle(
-                    "delete",
+              const observed = interruptedDeletion
+                ? yield* revalidateBeforeDelete({
+                    provider,
+                    resourceAdopt: isDeleteNode(node)
+                      ? node.resource.Adopt
+                      : plan.resources[fqn]?.resource.Adopt,
                     fqn,
-                    resourceType,
                     logicalId,
+                    resourceType,
                     instanceId,
-                  ),
-                );
+                    props,
+                    output: attr,
+                    interrupted: interruptedDeletion,
+                    message:
+                      `Cannot delete resource '${fqn}' (${resourceType}): ` +
+                      "the cloud resource exists but ownership cannot be proven. " +
+                      "Re-run with `--adopt` (or wrap the effect in `adopt(true)`) to delete it.",
+                  })
+                : attr;
+              if (observed !== undefined) {
+                yield* provider
+                  .delete({
+                    id: logicalId,
+                    fqn,
+                    instanceId,
+                    olds: props,
+                    output: observed,
+                    session: scopedSession,
+                    bindings: [],
+                  })
+                  .pipe(
+                    instrumentLifecycle(
+                      "delete",
+                      fqn,
+                      resourceType,
+                      logicalId,
+                      instanceId,
+                    ),
+                  );
               }
             }
 
