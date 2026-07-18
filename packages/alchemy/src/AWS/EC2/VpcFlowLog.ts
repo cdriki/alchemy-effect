@@ -196,7 +196,7 @@ export interface VpcFlowLogClient<Requirements = never> {
     input: ec2.DescribeFlowLogsRequest,
   ) => Effect.Effect<
     ec2.DescribeFlowLogsResult,
-    ec2.DescribeFlowLogsError,
+    ec2.DescribeFlowLogsError | ec2.InvalidFlowLogIdNotFound,
     Requirements
   >;
   createFlowLogs: (
@@ -393,6 +393,25 @@ const normalizedProps = (props: VpcFlowLogProps) => ({
     props.destinationOptions,
   ),
   tagFieldSpecifications: normalizedTagFields(props.tagFieldSpecifications),
+});
+
+const normalizedAttributes = (attributes: VpcFlowLog["Attributes"]) => ({
+  resourceId: attributes.resourceId,
+  resourceType: attributes.resourceType,
+  trafficType: attributes.trafficType,
+  logDestinationType: attributes.logDestinationType,
+  logDestinationArn: attributes.logDestinationArn,
+  deliverLogsPermissionArn: attributes.deliverLogsPermissionArn,
+  deliverCrossAccountRoleArn: attributes.deliverCrossAccountRoleArn,
+  logFormat: attributes.logFormat ?? defaultLogFormat(attributes.resourceType),
+  maxAggregationInterval: attributes.maxAggregationInterval,
+  destinationOptions: normalizedDestinationOptions(
+    attributes.logDestinationType,
+    attributes.destinationOptions,
+  ),
+  tagFieldSpecifications: normalizedTagFields(
+    attributes.tagFieldSpecifications,
+  ),
 });
 
 const validateProps = Effect.fn(function* (props: VpcFlowLogProps) {
@@ -612,9 +631,15 @@ export const VpcFlowLogProvider = <Requirements = LiveRequirements>(
       });
 
       const describeById = Effect.fn(function* (flowLogId: string) {
-        const result = yield* client.describeFlowLogs({
-          FlowLogIds: [flowLogId],
-        });
+        const result = yield* client
+          .describeFlowLogs({
+            FlowLogIds: [flowLogId],
+          })
+          .pipe(
+            Effect.catchTag("InvalidFlowLogId.NotFound", () =>
+              Effect.succeed({ FlowLogs: [] }),
+            ),
+          );
         return result.FlowLogs?.find(
           (flowLog) =>
             flowLog.FlowLogId === flowLogId &&
@@ -716,10 +741,16 @@ export const VpcFlowLogProvider = <Requirements = LiveRequirements>(
       return {
         stables: ["flowLogId", "flowLogArn"],
 
-        diff: Effect.fn(function* ({ olds, news }) {
+        diff: Effect.fn(function* ({ olds, news, output }) {
           if (!isResolved(news)) return;
           yield* validateProps(news);
-          if (!deepEqual(normalizedProps(olds), normalizedProps(news))) {
+          if (
+            !deepEqual(normalizedProps(olds), normalizedProps(news)) ||
+            (output !== undefined &&
+              !deepEqual(normalizedAttributes(output), normalizedProps(news), {
+                stripNullish: true,
+              }))
+          ) {
             return { action: "replace" } as const;
           }
         }),

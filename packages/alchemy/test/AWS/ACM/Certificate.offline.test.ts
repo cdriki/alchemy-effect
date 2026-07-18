@@ -135,6 +135,7 @@ const makePendingValidationCertificate = () => {
 const reconcileDnsValidation = (
   certificate: ReturnType<typeof makePendingValidationCertificate>,
   route53Client: CertificateRoute53Client,
+  providerOptions: NonNullable<Parameters<typeof CertificateProvider>[2]> = {},
 ) =>
   Effect.gen(function* () {
     const provider = yield* Provider.findProvider(Certificate);
@@ -146,7 +147,13 @@ const reconcileDnsValidation = (
       session: testSession,
     });
   }).pipe(
-    Effect.provide(CertificateProvider(certificate.mock.client, route53Client)),
+    Effect.provide(
+      CertificateProvider(
+        certificate.mock.client,
+        route53Client,
+        providerOptions,
+      ),
+    ),
     provideAwsLifecycle("eu-south-1"),
   );
 
@@ -388,6 +395,59 @@ it.live("types an unobservable InvalidChangeBatch as a collision", () => {
       expect(
         validation.calls.some(({ operation }) => operation === "GetChange"),
       ).toBe(false);
+    }),
+  );
+});
+
+it.live("caps validation-record visibility at ten observations", () => {
+  const certificate = makePendingValidationCertificate();
+  certificate.mock.certificates.get(
+    certificate.arn,
+  )!.detail.DomainValidationOptions = [];
+  const validation = makeValidationRoute53Client();
+  return reconcileDnsValidation(certificate, validation.client, {
+    validationRecordPollInterval: 0,
+  }).pipe(
+    Effect.flip,
+    Effect.map((error) => {
+      expect(error).toBeInstanceOf(Error);
+      if (error instanceof Error) {
+        expect(error.message).toBe("CertificateValidationRecordPending");
+      }
+      expect(
+        certificate.mock.calls.filter(
+          ({ operation }) => operation === "DescribeCertificate",
+        ),
+      ).toHaveLength(11);
+      expect(validation.calls).toEqual([]);
+    }),
+  );
+});
+
+it.live("caps certificate issuance at ten observations", () => {
+  const certificate = makePendingValidationCertificate();
+  const validation = makeValidationRoute53Client([
+    {
+      Name: validationRecord.Name,
+      Type: "CNAME",
+      TTL: 60,
+      ResourceRecords: [{ Value: validationRecord.Value }],
+    },
+  ]);
+  return reconcileDnsValidation(certificate, validation.client, {
+    issuancePollInterval: 0,
+  }).pipe(
+    Effect.flip,
+    Effect.map((error) => {
+      expect(error).toBeInstanceOf(Error);
+      if (error instanceof Error) {
+        expect(error.message).toBe("CertificatePendingValidation");
+      }
+      expect(
+        certificate.mock.calls.filter(
+          ({ operation }) => operation === "DescribeCertificate",
+        ),
+      ).toHaveLength(11);
     }),
   );
 });

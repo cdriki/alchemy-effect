@@ -1246,6 +1246,122 @@ describe("AWS.EC2.VpcPeeringConnection", () => {
   });
 
   it.effect(
+    "defaults omitted peering options to disabled DNS resolution",
+    () => {
+      const existing = makeConnection({
+        Status: { Code: "active" },
+        Tags: internalTags(),
+        RequesterVpcInfo: {
+          ...makeConnection().RequesterVpcInfo,
+          PeeringOptions: { AllowDnsResolutionFromRemoteVpc: true },
+        },
+        AccepterVpcInfo: {
+          ...makeConnection().AccepterVpcInfo,
+          PeeringOptions: { AllowDnsResolutionFromRemoteVpc: true },
+        },
+      });
+      const clients = makeClients([existing]);
+      return useProvider(clients.resolve, (provider) =>
+        Effect.gen(function* () {
+          const result = yield* provider.reconcile({
+            id: "MigrationPeer",
+            fqn: "MigrationPeer",
+            instanceId: "instance",
+            news: props,
+            olds: props,
+            output: outputFor(existing),
+            session,
+            bindings: [],
+          });
+
+          expect(result.requesterOptions).toEqual({
+            allowDnsResolutionFromRemoteVpc: false,
+          });
+          expect(result.accepterOptions).toEqual({
+            allowDnsResolutionFromRemoteVpc: false,
+          });
+          expect(
+            clients.calls
+              .filter((call) => call.operation === "modifyOptions")
+              .map((call) => call.input),
+          ).toEqual([
+            {
+              VpcPeeringConnectionId: "pcx-test",
+              RequesterPeeringConnectionOptions: {
+                AllowDnsResolutionFromRemoteVpc: false,
+              },
+              DryRun: false,
+            },
+            {
+              VpcPeeringConnectionId: "pcx-test",
+              AccepterPeeringConnectionOptions: {
+                AllowDnsResolutionFromRemoteVpc: false,
+              },
+              DryRun: false,
+            },
+          ]);
+        }),
+      );
+    },
+  );
+
+  it.effect("defaults omitted DNS option values to false", () => {
+    const existing = makeConnection({
+      Status: { Code: "active" },
+      Tags: internalTags(),
+      RequesterVpcInfo: {
+        ...makeConnection().RequesterVpcInfo,
+        PeeringOptions: { AllowDnsResolutionFromRemoteVpc: true },
+      },
+      AccepterVpcInfo: {
+        ...makeConnection().AccepterVpcInfo,
+        PeeringOptions: { AllowDnsResolutionFromRemoteVpc: true },
+      },
+    });
+    const clients = makeClients([existing]);
+    const news = {
+      ...props,
+      requesterOptions: {},
+      accepterOptions: {},
+    };
+    return useProvider(clients.resolve, (provider) =>
+      Effect.gen(function* () {
+        yield* provider.reconcile({
+          id: "MigrationPeer",
+          fqn: "MigrationPeer",
+          instanceId: "instance",
+          news,
+          olds: news,
+          output: outputFor(existing),
+          session,
+          bindings: [],
+        });
+
+        expect(
+          clients.calls
+            .filter((call) => call.operation === "modifyOptions")
+            .map((call) => call.input),
+        ).toEqual([
+          {
+            VpcPeeringConnectionId: "pcx-test",
+            RequesterPeeringConnectionOptions: {
+              AllowDnsResolutionFromRemoteVpc: false,
+            },
+            DryRun: false,
+          },
+          {
+            VpcPeeringConnectionId: "pcx-test",
+            AccepterPeeringConnectionOptions: {
+              AllowDnsResolutionFromRemoteVpc: false,
+            },
+            DryRun: false,
+          },
+        ]);
+      }),
+    );
+  });
+
+  it.effect(
     "lists only Alchemy-owned nonterminal connections in explicit scopes",
     () => {
       const owned = makeConnection({ Tags: internalTags() });

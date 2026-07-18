@@ -5,6 +5,7 @@ import {
 import * as acm from "@distilled.cloud/aws/acm";
 import * as route53 from "@distilled.cloud/aws/route-53";
 import * as Data from "effect/Data";
+import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Schedule from "effect/Schedule";
 import * as Stream from "effect/Stream";
@@ -210,9 +211,17 @@ export interface Certificate extends Resource<
  */
 export const Certificate = Resource<Certificate>("AWS.ACM.Certificate");
 
+interface CertificateProviderOptions {
+  /** Poll interval while ACM prepares DNS validation records. @default "5 seconds" */
+  validationRecordPollInterval?: Duration.Input;
+  /** Poll interval while ACM validates and issues the certificate. @default "6 seconds" */
+  issuancePollInterval?: Duration.Input;
+}
+
 export const CertificateProvider = (
   client: CertificateClient = acm,
   route53Client: CertificateRoute53Client = route53,
+  options: CertificateProviderOptions = {},
 ) =>
   Provider.effect(
     Certificate,
@@ -334,8 +343,10 @@ export const CertificateProvider = (
               error instanceof Error &&
               error.message === "CertificateValidationRecordPending",
             schedule: Schedule.max([
-              Schedule.fixed("2 seconds"),
-              Schedule.recurs(60),
+              Schedule.fixed(
+                options.validationRecordPollInterval ?? "5 seconds",
+              ),
+              Schedule.recurs(9),
             ]),
           }),
         );
@@ -367,8 +378,8 @@ export const CertificateProvider = (
               error instanceof Error &&
               error.message === "CertificatePendingValidation",
             schedule: Schedule.max([
-              Schedule.fixed("10 seconds"),
-              Schedule.recurs(60),
+              Schedule.fixed(options.issuancePollInterval ?? "6 seconds"),
+              Schedule.recurs(9),
             ]),
           }),
         );

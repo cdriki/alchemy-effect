@@ -695,7 +695,6 @@ const makeVpcPeeringConnectionProvider = <ClientR, ScopeR>(options: {
           if (observed.Status?.Code === "active") {
             const requesterOptions = news.requesterOptions;
             if (
-              requesterOptions &&
               optionChanged(
                 observed.RequesterVpcInfo?.PeeringOptions,
                 requesterOptions,
@@ -710,7 +709,6 @@ const makeVpcPeeringConnectionProvider = <ClientR, ScopeR>(options: {
             }
             const accepterOptions = news.accepterOptions;
             if (
-              accepterOptions &&
               optionChanged(
                 observed.AccepterVpcInfo?.PeeringOptions,
                 accepterOptions,
@@ -1014,18 +1012,18 @@ const toOptions = (
     : undefined;
 
 const toSdkOptions = (
-  options: VpcPeeringConnectionOptions,
+  options: VpcPeeringConnectionOptions | undefined,
 ): EC2.PeeringConnectionOptionsRequest => ({
-  AllowDnsResolutionFromRemoteVpc: options.allowDnsResolutionFromRemoteVpc,
+  AllowDnsResolutionFromRemoteVpc:
+    options?.allowDnsResolutionFromRemoteVpc ?? false,
 });
 
 const optionChanged = (
   observed: EC2.VpcPeeringConnectionOptionsDescription | undefined,
   desired: VpcPeeringConnectionOptions | undefined,
 ): boolean =>
-  desired !== undefined &&
-  observed?.AllowDnsResolutionFromRemoteVpc !==
-    desired.allowDnsResolutionFromRemoteVpc;
+  (observed?.AllowDnsResolutionFromRemoteVpc ?? false) !==
+  (desired?.allowDnsResolutionFromRemoteVpc ?? false);
 
 const toAttributes = Effect.fn(function* (
   connection: EC2.VpcPeeringConnection,

@@ -10,7 +10,7 @@ import { Unowned } from "@/AdoptPolicy.ts";
 import * as Provider from "@/Provider.ts";
 import { Stack } from "@/Stack.ts";
 import { Stage } from "@/Stage.ts";
-import type * as EC2 from "@distilled.cloud/aws/ec2";
+import * as EC2 from "@distilled.cloud/aws/ec2";
 import { expect, it } from "alchemy-test";
 import * as Effect from "effect/Effect";
 
@@ -618,9 +618,33 @@ it.effect("classifies tags as mutable and configuration as replacement", () => {
         newBindings: [],
         output: undefined,
       });
+      const observedDriftDiff = yield* provider.diff!({
+        id: "FlowLog",
+        fqn: "FlowLog",
+        instanceId: "instance-1",
+        olds: props,
+        news: props,
+        oldBindings: [],
+        newBindings: [],
+        output: {
+          flowLogId: "fl-existing",
+          flowLogArn:
+            "arn:aws:ec2:eu-south-1:123456789012:vpc-flow-log/fl-existing",
+          resourceId: props.resourceId,
+          resourceType: props.resourceType,
+          trafficType: props.trafficType,
+          logDestinationType: props.logDestinationType,
+          logDestinationArn:
+            "arn:aws:logs:eu-south-1:123456789012:log-group:drifted",
+          deliverLogsPermissionArn: props.deliverLogsPermissionArn,
+          maxAggregationInterval: 60,
+          tags: {},
+        },
+      });
 
       expect(tagDiff).toBeUndefined();
       expect(destinationDiff).toEqual({ action: "replace" });
+      expect(observedDriftDiff).toEqual({ action: "replace" });
     }),
   );
 });
@@ -657,6 +681,52 @@ it.effect("treats a missing flow log as deleted", () => {
           input: { FlowLogIds: ["fl-missing"] },
         },
       ]);
+    }),
+  );
+});
+
+it.effect("normalizes typed flow-log not-found during read and delete", () => {
+  const { client } = makeClient();
+  const notFoundClient: VpcFlowLogClient = {
+    ...client,
+    describeFlowLogs: (input) =>
+      input.FlowLogIds
+        ? Effect.fail(new EC2.InvalidFlowLogIdNotFound({}))
+        : client.describeFlowLogs(input),
+  };
+  const output = {
+    flowLogId: "fl-missing" as const,
+    flowLogArn:
+      "arn:aws:ec2:eu-south-1:123456789012:vpc-flow-log/fl-missing" as const,
+    resourceId: props.resourceId,
+    resourceType: props.resourceType,
+    trafficType: props.trafficType,
+    logDestinationType: props.logDestinationType,
+    logDestinationArn: props.logDestinationArn,
+    deliverLogsPermissionArn: props.deliverLogsPermissionArn,
+    maxAggregationInterval: 60,
+    tags: {},
+  };
+  return withProvider(notFoundClient, (provider) =>
+    Effect.gen(function* () {
+      const read = yield* provider.read!({
+        id: "FlowLog",
+        fqn: "FlowLog",
+        instanceId: "instance-1",
+        olds: props,
+        output,
+      });
+      expect(read).toBeUndefined();
+
+      yield* provider.delete({
+        id: "FlowLog",
+        fqn: "FlowLog",
+        instanceId: "instance-1",
+        olds: props,
+        output,
+        session,
+        bindings: [],
+      });
     }),
   );
 });
