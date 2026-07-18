@@ -3,6 +3,7 @@ import {
   SecurityGroupRule,
   SecurityGroupRuleAdoptionUnsupported,
   SecurityGroupRuleForeign,
+  SecurityGroupRuleIdentityConflict,
   SecurityGroupRuleIdentityDrift,
   type SecurityGroupRuleProps,
   SecurityGroupRuleVisibilityPending,
@@ -14,9 +15,17 @@ import {
 import * as Provider from "@/Provider.ts";
 import { Stack, type StackSpec } from "@/Stack.ts";
 import { Stage } from "@/Stage.ts";
+import { UnknownAwsError } from "@distilled.cloud/aws/Errors";
 import * as EC2 from "@distilled.cloud/aws/ec2";
 import { describe, expect, it } from "alchemy-test";
+import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
+
+class TypedDuplicateError extends Data.TaggedError(
+  "InvalidPermission.Duplicate",
+)<{}> {}
+
+type AuthorizeError = TypedDuplicateError | UnknownAwsError;
 
 const props: SecurityGroupRuleProps = {
   groupId: "sg-test",
@@ -85,9 +94,11 @@ const outputFor = (
 const makeClient = (
   initial: ReadonlyArray<EC2.SecurityGroupRule> = [],
   options: {
-    authorizeDuplicate?: boolean;
+    authorizeError?: AuthorizeError;
+    raceRuleCount?: number;
     raceTags?: EC2.Tag[];
     hiddenIdReads?: number;
+    hiddenListReadsAfterAuthorize?: number;
     revokeNotFound?: boolean;
   } = {},
 ) => {
@@ -98,19 +109,31 @@ const makeClient = (
     | EC2.UpdateSecurityGroupRuleDescriptionsEgressRequest
   > = [];
   const visibility: string[] = [];
+  const listVisibility: string[] = [];
   let hiddenIdReads = options.hiddenIdReads ?? 0;
+  let hiddenListReads = 0;
 
   const authorize = () =>
     Effect.sync(() => {
-      const created = ruleFor({ Tags: options.raceTags ?? ownershipTags });
-      rules.push(created);
+      const created = Array.from(
+        {
+          length: options.raceRuleCount ?? (options.authorizeError ? 0 : 1),
+        },
+        (_, index) =>
+          ruleFor({
+            SecurityGroupRuleId: `sgr-test${index || ""}`,
+            Tags: options.raceTags ?? ownershipTags,
+          }),
+      );
+      rules.push(...created);
       calls.push("authorize");
+      hiddenListReads = options.hiddenListReadsAfterAuthorize ?? 0;
       return created;
     }).pipe(
       Effect.flatMap((created) =>
-        options.authorizeDuplicate
-          ? Effect.fail(new EC2.InvalidPermissionDuplicate({}))
-          : Effect.succeed({ SecurityGroupRules: [created] }),
+        options.authorizeError
+          ? Effect.fail(options.authorizeError)
+          : Effect.succeed({ SecurityGroupRules: created }),
       ),
     );
 
@@ -168,7 +191,15 @@ const makeClient = (
         };
       }),
     listSecurityGroupRules: () =>
-      Effect.sync(() => [{ SecurityGroupRules: [...rules] }]),
+      Effect.sync(() => {
+        if (hiddenListReads > 0) {
+          hiddenListReads -= 1;
+          listVisibility.push("hidden");
+          return [{ SecurityGroupRules: [] }];
+        }
+        listVisibility.push("visible");
+        return [{ SecurityGroupRules: [...rules] }];
+      }),
     authorizeSecurityGroupIngress: authorize,
     authorizeSecurityGroupEgress: authorize,
     updateSecurityGroupRuleDescriptionsIngress: (input) =>
@@ -189,7 +220,14 @@ const makeClient = (
     revokeSecurityGroupEgress: revoke,
   } satisfies SecurityGroupRuleClient;
 
-  return { client, calls, rules, visibility, descriptionRequests };
+  return {
+    client,
+    calls,
+    rules,
+    visibility,
+    listVisibility,
+    descriptionRequests,
+  };
 };
 
 const useProvider = <A, E>(
@@ -234,9 +272,10 @@ describe("AWS.EC2.SecurityGroupRule offline ownership", () => {
     );
   });
 
-  it.effect("recovers an owned duplicate create race", () => {
+  it.effect("recovers a typed duplicate create race", () => {
     const fake = makeClient([], {
-      authorizeDuplicate: true,
+      authorizeError: new TypedDuplicateError(),
+      raceRuleCount: 1,
     });
     return useProvider(fake.client, (provider) =>
       Effect.gen(function* () {
@@ -249,9 +288,89 @@ describe("AWS.EC2.SecurityGroupRule offline ownership", () => {
     );
   });
 
+  it.effect("recovers a released Distilled duplicate create race", () => {
+    const fake = makeClient([], {
+      authorizeError: new UnknownAwsError({
+        errorTag: "InvalidPermission.Duplicate",
+        errorData: {},
+        message: "duplicate permission",
+      }),
+      raceRuleCount: 1,
+    });
+    return useProvider(fake.client, (provider) =>
+      Effect.gen(function* () {
+        const result = yield* reconcile(provider);
+        expect(result.securityGroupRuleId).toBe("sgr-test");
+        expect(fake.calls.filter((call) => call === "authorize")).toHaveLength(
+          1,
+        );
+      }),
+    );
+  });
+
+  it.effect("passes through other unknown AWS errors", () => {
+    const authorizeError = new UnknownAwsError({
+      errorTag: "InvalidGroup.NotFound",
+      errorData: {},
+      message: "group not found",
+    });
+    const fake = makeClient([], { authorizeError });
+    return useProvider(fake.client, (provider) =>
+      Effect.gen(function* () {
+        const error = yield* reconcile(provider).pipe(Effect.flip);
+        expect(error).toBe(authorizeError);
+        expect(fake.calls.filter((call) => call === "authorize")).toHaveLength(
+          1,
+        );
+      }),
+    );
+  });
+
+  it.effect("rejects an ambiguous duplicate create race", () => {
+    const fake = makeClient([], {
+      authorizeError: new UnknownAwsError({
+        errorTag: "InvalidPermission.Duplicate",
+        errorData: {},
+        message: "duplicate permission",
+      }),
+      raceRuleCount: 2,
+    });
+    return useProvider(fake.client, (provider) =>
+      Effect.gen(function* () {
+        const error = yield* reconcile(provider).pipe(Effect.flip);
+        expect(error).toBeInstanceOf(SecurityGroupRuleIdentityConflict);
+      }),
+    );
+  });
+
+  it.effect("waits for duplicate race visibility", () => {
+    const fake = makeClient([], {
+      authorizeError: new UnknownAwsError({
+        errorTag: "InvalidPermission.Duplicate",
+        errorData: {},
+        message: "duplicate permission",
+      }),
+      raceRuleCount: 1,
+      hiddenListReadsAfterAuthorize: 2,
+    });
+    return useProvider(fake.client, (provider) =>
+      Effect.gen(function* () {
+        const result = yield* reconcile(provider);
+        expect(result.securityGroupRuleId).toBe("sgr-test");
+        expect(fake.listVisibility).toEqual([
+          "visible",
+          "hidden",
+          "hidden",
+          "visible",
+        ]);
+      }),
+    );
+  });
+
   it.effect("rejects a foreign duplicate-race winner", () => {
     const fake = makeClient([], {
-      authorizeDuplicate: true,
+      authorizeError: new TypedDuplicateError(),
+      raceRuleCount: 1,
       raceTags: [],
     });
     return useProvider(fake.client, (provider) =>

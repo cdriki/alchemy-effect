@@ -1,4 +1,5 @@
 import { Credentials } from "@distilled.cloud/aws/Credentials";
+import { UnknownAwsError } from "@distilled.cloud/aws/Errors";
 import * as ec2 from "@distilled.cloud/aws/ec2";
 import { Region } from "@distilled.cloud/aws/Region";
 import * as Data from "effect/Data";
@@ -330,6 +331,10 @@ export class SecurityGroupRuleVisibilityPending extends Data.TaggedError(
   "SecurityGroupRuleVisibilityPending",
 )<{ securityGroupRuleId: string }> {}
 
+interface InvalidPermissionDuplicateError {
+  readonly _tag: "InvalidPermission.Duplicate";
+}
+
 export interface SecurityGroupRuleClient<R = never> {
   describeSecurityGroupRules(
     input: ec2.DescribeSecurityGroupRulesRequest,
@@ -347,14 +352,14 @@ export interface SecurityGroupRuleClient<R = never> {
     input: ec2.AuthorizeSecurityGroupIngressRequest,
   ): Effect.Effect<
     ec2.AuthorizeSecurityGroupIngressResult,
-    ec2.AuthorizeSecurityGroupIngressError,
+    ec2.AuthorizeSecurityGroupIngressError | InvalidPermissionDuplicateError,
     R
   >;
   authorizeSecurityGroupEgress(
     input: ec2.AuthorizeSecurityGroupEgressRequest,
   ): Effect.Effect<
     ec2.AuthorizeSecurityGroupEgressResult,
-    ec2.AuthorizeSecurityGroupEgressError,
+    ec2.AuthorizeSecurityGroupEgressError | InvalidPermissionDuplicateError,
     R
   >;
   updateSecurityGroupRuleDescriptionsIngress(
@@ -681,7 +686,7 @@ const makeSecurityGroupRuleProvider = <R>(
               }
               yield* session.note(`Security Group Rule created: ${newRuleId}`);
               observed = yield* requireOwnedRule(newRuleId, internalTags);
-            } else if (result.failure._tag === "InvalidPermission.Duplicate") {
+            } else if (isInvalidPermissionDuplicate(result.failure)) {
               const matches = yield* findExactRules(news).pipe(
                 Effect.flatMap((matches) =>
                   matches.length > 0
@@ -867,6 +872,20 @@ const ruleMatchesProps = (
   cidrEquals(rule.CidrIpv6, props.cidrIpv6) &&
   rule.ReferencedGroupInfo?.GroupId === props.referencedGroupId &&
   rule.PrefixListId === props.prefixListId;
+
+// AWS's machine-readable EC2 model omits this real service error, so released
+// Distilled uses UnknownAwsError. Match only its exact wire code temporarily;
+// post-error reconciliation still handles races and validates uniqueness and
+// ownership. Remove this bridge once corrected Distilled is the minimum version.
+const isInvalidPermissionDuplicate = (
+  error:
+    | ec2.AuthorizeSecurityGroupIngressError
+    | ec2.AuthorizeSecurityGroupEgressError
+    | InvalidPermissionDuplicateError,
+): boolean =>
+  error._tag === "InvalidPermission.Duplicate" ||
+  (error instanceof UnknownAwsError &&
+    error.errorTag === "InvalidPermission.Duplicate");
 
 const ruleMatchesAttributes = (
   rule: ec2.SecurityGroupRule,
