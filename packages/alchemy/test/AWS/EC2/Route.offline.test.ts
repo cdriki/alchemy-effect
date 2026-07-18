@@ -1,4 +1,5 @@
-import { Unowned } from "@/AdoptPolicy.ts";
+import { adopt, OwnedBySomeoneElse, Unowned } from "@/AdoptPolicy.ts";
+import { Providers } from "@/AWS/Providers.ts";
 import type { ScopedPlanStatusSession } from "@/Cli/Cli.ts";
 import {
   Route,
@@ -13,16 +14,22 @@ import {
   RouteProviderWithClient,
 } from "@/AWS/EC2/RouteTestSupport.ts";
 import type { VpcPeeringConnectionId } from "@/AWS/EC2/VpcPeeringConnection.ts";
+import { RouteTableId } from "@/AWS/EC2/RouteTable.ts";
 import * as Provider from "@/Provider.ts";
+import { isResourceState, type ResourceState, State } from "@/State";
+import * as Test from "@/Test/Alchemy.ts";
 import * as EC2 from "@distilled.cloud/aws/ec2";
 import { describe, expect, it } from "alchemy-test";
+import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Layer from "effect/Layer";
 
-const oldProps: RouteProps = {
-  routeTableId: "rtb-test",
+const oldProps = {
+  routeTableId: RouteTableId("test"),
   destinationCidrBlock: "10.0.0.0/16",
   gatewayId: "igw-old",
-};
+} satisfies RouteProps;
 
 const newProps: RouteProps = { ...oldProps, gatewayId: "igw-new" };
 
@@ -32,9 +39,7 @@ const session: ScopedPlanStatusSession = {
   note: () => Effect.void,
 };
 
-const isRouteTableId = (
-  value: string | undefined,
-): value is RouteProps["routeTableId"] =>
+const isRouteTableId = (value: string | undefined): value is RouteTableId =>
   value !== undefined && /^rtb-[A-Za-z0-9]+$/.test(value);
 
 const isVpcPeeringConnectionId = (
@@ -60,7 +65,9 @@ const routeFor = (props: RouteProps): EC2.Route => ({
   State: "active",
 });
 
-const outputFor = (props: RouteProps): Route["Attributes"] => ({
+const outputFor = (
+  props: RouteProps & { routeTableId: RouteTableId },
+): Route["Attributes"] => ({
   routeTableId: props.routeTableId,
   destinationCidrBlock: props.destinationCidrBlock,
   destinationIpv6CidrBlock: props.destinationIpv6CidrBlock,
@@ -169,7 +176,18 @@ const makeClient = (
         ),
       ),
   } satisfies RouteClient;
-  return { client, calls, current: () => route };
+  return {
+    client,
+    calls,
+    current: () => route,
+    setRoute: (next: EC2.Route | undefined) =>
+      Effect.sync(() => {
+        route = next;
+      }),
+    clearCalls: Effect.sync(() => {
+      calls.splice(0);
+    }),
+  };
 };
 
 const useProvider = <A, E>(
@@ -198,14 +216,107 @@ const reconcile = (
     bindings: [],
   });
 
+const engineFake = makeClient();
+const engineProviders = Layer.effect(
+  Providers,
+  Provider.collection([Route]),
+).pipe(Layer.provide(RouteProviderWithClient(engineFake.client)));
+const { test: engineTest, beforeEach } = Test.make({
+  providers: engineProviders,
+});
+
+beforeEach(
+  Effect.gen(function* () {
+    yield* engineFake.setRoute(undefined);
+    yield* engineFake.clearCalls;
+  }),
+);
+
+const markRouteDeleting = Effect.fn(function* (stackName: string) {
+  const state = yield* yield* State;
+  const [fqn] = yield* state.list({ stack: stackName, stage: "test" });
+  const row = fqn
+    ? yield* state.get({ stack: stackName, stage: "test", fqn })
+    : undefined;
+  if (!fqn || !isResourceState(row)) {
+    return yield* Effect.fail(new Error("Route state not found"));
+  }
+  yield* state.set({
+    stack: stackName,
+    stage: "test",
+    fqn,
+    value: {
+      ...row,
+      status: "deleting",
+      props: row.props,
+      attr: row.attr,
+    } satisfies ResourceState,
+  });
+});
+
 describe("AWS.EC2.Route offline ownership", () => {
-  it.effect("keeps output peering IDs string-compatible", () =>
-    Effect.sync(() => {
-      const attributes = {
-        vpcPeeringConnectionId: "custom-provider-peer",
-      } satisfies Pick<Route["Attributes"], "vpcPeeringConnectionId">;
-      expect(attributes.vpcPeeringConnectionId).toBe("custom-provider-peer");
-    }),
+  it.effect(
+    "brands route table output and keeps peering output compatible",
+    () =>
+      Effect.sync(() => {
+        const attributes = {
+          routeTableId: "rtb-custom",
+          vpcPeeringConnectionId: "custom-provider-peer",
+        } satisfies Pick<
+          Route["Attributes"],
+          "routeTableId" | "vpcPeeringConnectionId"
+        >;
+        const routeTableId: RouteTableId = attributes.routeTableId;
+        expect(routeTableId).toBe("rtb-custom");
+        expect(attributes.vpcPeeringConnectionId).toBe("custom-provider-peer");
+      }),
+  );
+
+  it.effect("validates route table IDs before emitting attributes", () => {
+    const malformed: RouteProps = {
+      ...oldProps,
+      routeTableId: "custom-route-table",
+    };
+    const fake = makeClient();
+    return useProvider(fake.client, (provider) =>
+      Effect.gen(function* () {
+        const error = yield* reconcile(
+          provider,
+          malformed,
+          undefined,
+          undefined,
+        ).pipe(Effect.flip);
+        expect(error).toBeInstanceOf(RouteInvalidResponse);
+        expect(fake.calls).toEqual([]);
+      }),
+    );
+  });
+
+  engineTest.provider(
+    "requires adoption when an identical route is recreated after interrupted delete",
+    (stack) =>
+      Effect.gen(function* () {
+        yield* stack.destroy();
+        yield* stack.deploy(Route("Route", oldProps));
+        yield* markRouteDeleting(stack.name);
+
+        // The original delete succeeded but state persistence failed. A foreign
+        // actor then recreated the same route identity and target.
+        yield* engineFake.setRoute(undefined);
+        yield* engineFake.setRoute(routeFor(oldProps));
+        yield* engineFake.clearCalls;
+
+        const exit = yield* stack.destroy().pipe(Effect.exit);
+        expect(Exit.isFailure(exit)).toBe(true);
+        if (Exit.isFailure(exit)) {
+          const reason = exit.cause.reasons.find(Cause.isFailReason);
+          expect(reason?.error).toBeInstanceOf(OwnedBySomeoneElse);
+        }
+        expect(engineFake.calls).not.toContain("delete");
+
+        yield* stack.destroy().pipe(adopt(true));
+        expect(engineFake.calls).toContain("delete");
+      }),
   );
 
   it.effect("fails closed on a cold collision", () => {
@@ -294,11 +405,11 @@ describe("AWS.EC2.Route offline ownership", () => {
       destinationCidrBlock: "10.0.1.42/16",
     };
     const ipv4Fake = makeClient(routeFor(oldProps));
-    const ipv6Stored: RouteProps = {
+    const ipv6Stored = {
       routeTableId: oldProps.routeTableId,
       destinationIpv6CidrBlock: "2001:db8::/64",
       gatewayId: oldProps.gatewayId,
-    };
+    } satisfies RouteProps;
     const ipv6News: RouteProps = {
       ...ipv6Stored,
       destinationIpv6CidrBlock: "2001:0DB8:0000:0000:0001::/64",

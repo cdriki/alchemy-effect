@@ -14,6 +14,7 @@ import * as Provider from "../../Provider.ts";
 import { Resource } from "../../Resource.ts";
 import type { Providers } from "../Providers.ts";
 import { cidrEquals } from "./Cidr.ts";
+import type { RouteTableId } from "./RouteTable.ts";
 
 export interface RouteProps {
   /**
@@ -110,7 +111,7 @@ export interface Route extends Resource<
     /**
      * The ID of the route table that contains this route.
      */
-    routeTableId: string;
+    routeTableId: RouteTableId;
     /**
      * The IPv4 CIDR block used for the destination match.
      */
@@ -376,10 +377,22 @@ const makeRouteProvider = <R>(client: RouteClient<R>) =>
     Route,
     Effect.gen(function* () {
       return {
-        read: Effect.fn(function* ({ olds, output }) {
+        read: Effect.fn(function* ({ olds, output, recovery }) {
+          const dest =
+            olds.destinationCidrBlock ||
+            olds.destinationIpv6CidrBlock ||
+            olds.destinationPrefixListId ||
+            "unknown";
+          if (!isRouteTableId(olds.routeTableId)) {
+            return yield* new RouteInvalidResponse({
+              routeTableId: olds.routeTableId,
+              destination: dest,
+            });
+          }
           const route = yield* describeRoute(client, olds.routeTableId, olds);
           if (!route) return undefined;
           const attrs = routeToAttributes(olds.routeTableId, route);
+          if (recovery && output !== undefined) return Unowned(attrs);
           if (
             output === undefined ||
             !routeTargetMatches(route, olds) ||
@@ -426,6 +439,12 @@ const makeRouteProvider = <R>(client: RouteClient<R>) =>
             news.destinationIpv6CidrBlock ||
             news.destinationPrefixListId ||
             "unknown";
+          if (!isRouteTableId(news.routeTableId)) {
+            return yield* new RouteInvalidResponse({
+              routeTableId: news.routeTableId,
+              destination: dest,
+            });
+          }
 
           const targetParams = {
             RouteTableId: news.routeTableId,
@@ -695,7 +714,7 @@ const routeTargetMatchesAttributes = (
   route.CoreNetworkArn === attrs.coreNetworkArn;
 
 const routeToAttributes = (
-  routeTableId: string,
+  routeTableId: RouteTableId,
   route: EC2.Route,
 ): Route["Attributes"] => ({
   routeTableId,
@@ -716,7 +735,7 @@ const routeToAttributes = (
   coreNetworkArn: route.CoreNetworkArn,
 });
 
-const isRouteTableId = (value: string): boolean =>
+const isRouteTableId = (value: string): value is RouteTableId =>
   /^rtb-[A-Za-z0-9]+$/.test(value);
 
 const isVpcPeeringConnectionId = (value: string): boolean =>
